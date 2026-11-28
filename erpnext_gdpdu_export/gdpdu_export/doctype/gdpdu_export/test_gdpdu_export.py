@@ -1408,15 +1408,13 @@ def set_cancellation_time(
 	voucher_no: str,
 	timestamp: str,
 	posting_date: str | None = None,
-	original_rows: list[str] | None = None,
 	ledger_rows: bool = True,
 ) -> None:
 	"""Date the mirrored ledger rows of a cancelled voucher, i.e. the moment of cancellation.
 
 	``posting_date`` moves the mirrored rows' posting date as well, which the immutable
-	ledger sets to the cancellation date. ``original_rows`` names the payment ledger rows
-	that existed before the cancellation; without it the mirrored rows are picked by sign.
-	``ledger_rows=False`` leaves the payment ledger alone and dates the GL rows only.
+	ledger sets to the cancellation date. ``ledger_rows=False`` leaves the payment ledger
+	alone and dates the GL rows only.
 	"""
 	params = {"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no}
 	frappe.db.sql(
@@ -1429,16 +1427,12 @@ def set_cancellation_time(
 		return
 	# The payment ledger keeps the voucher's remark. Receivable rows of an invoice are
 	# positive, of a received payment negative; the mirrored rows carry the opposite sign.
-	if original_rows:
-		params["original_rows"] = tuple(original_rows)
-		mirrored = "name NOT IN %(original_rows)s"
-	else:
-		voucher_type = frappe.db.get_value("Payment Ledger Entry", {"voucher_no": voucher_no}, "voucher_type")
-		mirrored = "amount > 0" if voucher_type == "Payment Entry" else "amount < 0"
+	voucher_type = frappe.db.get_value("Payment Ledger Entry", {"voucher_no": voucher_no}, "voucher_type")
+	mirrored_sign = ">" if voucher_type == "Payment Entry" else "<"
 	frappe.db.sql(
 		f"""UPDATE `tabPayment Ledger Entry` SET creation = %(timestamp)s,
 			posting_date = COALESCE(%(posting_date)s, posting_date)
-		WHERE voucher_no = %(voucher_no)s AND {mirrored}""",
+		WHERE voucher_no = %(voucher_no)s AND amount {mirrored_sign} 0""",
 		params,
 	)
 
