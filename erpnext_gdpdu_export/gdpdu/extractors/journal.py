@@ -1,6 +1,7 @@
 """journal.csv — the complete posting journal of the period (SPEC.md).
 
-Source: GL Entry of the company, ``is_cancelled = 0``, restricted to the company's
+Source: GL Entry of the company as booked at the key date (see
+:data:`~.base.GL_ENTRY_BOOKED_CONDITION`), restricted to the company's
 authoritative finance book plus entries without a finance book (SPEC.md), ordered by
 posting date, creation and name. Rows are fetched in chunks via keyset pagination so a journal
 with hundreds of thousands of entries never loads into memory at once.
@@ -13,7 +14,7 @@ from collections.abc import Iterator
 import frappe
 
 from ..formats import clean_text
-from .base import FINANCE_BOOK_CONDITION, ExtractionContext
+from .base import FINANCE_BOOK_CONDITION, GL_ENTRY_BOOKED_CONDITION, ExtractionContext
 
 TABLE_KEY = "journal"
 
@@ -25,7 +26,7 @@ _SELECT = """
 	FROM `tabGL Entry` gle
 	WHERE gle.company = %(company)s
 		AND gle.posting_date BETWEEN %(from_date)s AND %(to_date)s
-		AND IFNULL(gle.is_cancelled, 0) = 0
+		{booked}
 		{finance_book}
 		{cursor}
 	ORDER BY gle.posting_date, gle.creation, gle.name
@@ -76,7 +77,11 @@ def _fetch(ctx: ExtractionContext, cursor: tuple | None) -> list:
 		)
 
 	return frappe.db.sql(
-		_SELECT.format(finance_book=FINANCE_BOOK_CONDITION, cursor=condition), params, as_dict=True
+		_SELECT.format(
+			booked=GL_ENTRY_BOOKED_CONDITION, finance_book=FINANCE_BOOK_CONDITION, cursor=condition
+		),
+		params,
+		as_dict=True,
 	)
 
 

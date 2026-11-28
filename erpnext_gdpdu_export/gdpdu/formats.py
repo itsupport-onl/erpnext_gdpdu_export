@@ -80,17 +80,26 @@ def format_numeric(value, accuracy: int = 2) -> str:
 	if value is None or value == "":
 		return ""
 
+	quantized = round_amount(value, accuracy)
+	if quantized == 0:
+		# Avoid "-0,00" for tiny negative rounding remainders.
+		quantized = abs(quantized)
+	return f"{quantized:f}".replace(".", DECIMAL_SYMBOL)
+
+
+def round_amount(value, accuracy: int = 2) -> Decimal:
+	"""Return ``value`` as a Decimal with ``accuracy`` places, rounded half up.
+
+	The one rounding rule of the export: the CSV cells use it, and the protocol sums the
+	rounded cell values so its totals equal the column totals of the CSV to the cent.
+	"""
 	try:
 		# repr() keeps the decimal literal a user would expect from a float.
 		number = Decimal(repr(value) if isinstance(value, float) else str(value).strip())
 	except InvalidOperation as exc:
 		raise ValueError(f"Cannot format {value!r} as a GDPdU number") from exc
 
-	quantized = number.quantize(Decimal(1).scaleb(-accuracy), rounding=ROUND_HALF_UP)
-	if quantized == 0:
-		# Avoid "-0,00" for tiny negative rounding remainders.
-		quantized = abs(quantized)
-	return f"{quantized:f}".replace(".", DECIMAL_SYMBOL)
+	return number.quantize(Decimal(1).scaleb(-accuracy), rounding=ROUND_HALF_UP)
 
 
 def clean_text(value) -> str:

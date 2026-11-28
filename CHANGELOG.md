@@ -20,6 +20,19 @@
   uneingeschränkten Erfolgs (Review 4).
 
 ### Behoben
+- **Storno nach dem Stichtag** (Review 5): Ein Beleg, der erst nach dem Exportende storniert
+  wurde, verschwand rückwirkend aus Journal, offenen Posten, Geschäftspartnern und
+  Belegebene, weil ERPNext seine GL Entries nachträglich mit `is_cancelled = 1` markiert.
+  Jetzt gilt der Buchungsstand zum Stichtag: Der Stornozeitpunkt wird aus der Anlagezeit
+  der Gegenbuchungen bestimmt; was bis zum Stichtag storniert war, bleibt wie in ERPNext
+  ausgeblendet, was danach storniert wurde, steht mit seinen ursprünglichen Buchungen im
+  Paket (Journal, OPOS, Debitoren/Kreditoren, Rechnungen, Positionen, Zahlungen,
+  Zuordnungen). Regel in SPEC.md, „Stichtagsprinzip bei Stornierungen“.
+- **Protokollsummen** (Review 5): Summe Soll und Summe Haben im Prüfprotokoll werden aus
+  den je Zeile kaufmännisch auf zwei Nachkommastellen gerundeten Beträgen gebildet, also
+  aus den Werten der CSV-Zellen; vorher summierten sie die ungerundeten Hauptbuchwerte und
+  konnten bei vielen Zeilen mit mehr als zwei Nachkommastellen um Cent von den
+  Spaltensummen der journal.csv abweichen.
 - Anlagenbuchhaltung mit mehreren Finanzbüchern: Die Abschreibungsparameter kamen aus der
   ersten Finanzbuchzeile der Anlage, die gebuchten Abschreibungen wurden aber über alle
   Finanzbücher summiert; bei paralleler Abschreibung in zwei Büchern war der Buchwert zu

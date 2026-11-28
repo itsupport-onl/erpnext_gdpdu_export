@@ -112,14 +112,27 @@ class TestGDPdUCompanySettings(AppTestCase):
 			rows = self.read_csv(files, "journal.csv")
 
 			# The journal holds the company's own entries of its authoritative finance book
-			# plus the entries without a finance book (SPEC.md, Maßgebliches Finanzbuch).
+			# plus the entries without a finance book (SPEC.md, Maßgebliches Finanzbuch), as
+			# booked at the key date (SPEC.md, Stichtagsprinzip): live rows, and original rows
+			# of vouchers that were cancelled only after the key date.
 			finance_book = frappe.db.get_value("Company", company, "default_finance_book") or ""
 			expected = frappe.db.sql_list(
 				"""
-				SELECT name FROM `tabGL Entry`
-				WHERE company = %(company)s AND is_cancelled = 0
+				SELECT name FROM `tabGL Entry` gle
+				WHERE company = %(company)s
 					AND posting_date BETWEEN %(from_date)s AND %(to_date)s
 					AND IFNULL(finance_book, '') IN ('', %(finance_book)s)
+					AND (
+						IFNULL(is_cancelled, 0) = 0
+						OR (
+							IFNULL(remarks, '') NOT LIKE 'On cancellation of %%'
+							AND (
+								SELECT DATE(MIN(rev.creation)) FROM `tabGL Entry` rev
+								WHERE rev.voucher_no = gle.voucher_no AND rev.is_cancelled = 1
+									AND rev.remarks LIKE 'On cancellation of %%'
+							) > %(to_date)s
+						)
+					)
 				""",
 				{
 					"company": company,

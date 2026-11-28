@@ -14,7 +14,7 @@ from collections.abc import Iterator
 import frappe
 
 from . import open_items
-from .base import FINANCE_BOOK_CONDITION, ExtractionContext
+from .base import FINANCE_BOOK_CONDITION, GL_ENTRY_BOOKED_CONDITION, ExtractionContext
 
 CUSTOMER_TABLE_KEY = "customers"
 SUPPLIER_TABLE_KEY = "suppliers"
@@ -24,7 +24,7 @@ _PARTIES_IN_PERIOD = """
 	FROM `tabGL Entry` gle
 	WHERE gle.company = %(company)s
 		AND gle.posting_date BETWEEN %(from_date)s AND %(to_date)s
-		AND IFNULL(gle.is_cancelled, 0) = 0
+		{booked}
 		{finance_book}
 		AND gle.party_type = %(party_type)s
 		AND IFNULL(gle.party, '') != ''
@@ -93,7 +93,7 @@ def _iter_parties(ctx: ExtractionContext, party_type: str, name_field: str) -> I
 
 def _relevant_parties(ctx: ExtractionContext, party_type: str) -> list[str]:
 	rows = frappe.db.sql(
-		_PARTIES_IN_PERIOD.format(finance_book=FINANCE_BOOK_CONDITION),
+		_PARTIES_IN_PERIOD.format(booked=GL_ENTRY_BOOKED_CONDITION, finance_book=FINANCE_BOOK_CONDITION),
 		{
 			"company": ctx.company,
 			"from_date": ctx.from_date,

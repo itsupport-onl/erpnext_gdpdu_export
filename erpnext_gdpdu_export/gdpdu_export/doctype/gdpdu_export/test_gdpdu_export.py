@@ -82,6 +82,7 @@ class TestGDPdUExport(AppTestCase):
 		cls.from_date = f"{cls.year}-01-01"
 		cls.to_date = f"{cls.year}-12-31"
 		cls.fiscal_year = create_fixtures()
+		cls.accounts = {row[0]: create_account(row) for row in ACCOUNTS}
 		frappe.db.commit()
 
 	def build(self):
@@ -381,6 +382,55 @@ class TestGDPdUExport(AppTestCase):
 		self.assertEqual(rows[invoice]["Belegart"], "Sales Invoice")
 		self.assertEqual(rows[invoice]["Stichtag"], self.to_date.replace("-", ""))
 		self.assertTrue(all(row["OffenerBetrag"] != "0,00" for row in rows.values()))
+
+	def test_voucher_cancelled_after_the_key_date_stays_in_the_books(self):
+		"""Review 5: the books as they stood at the key date, not as ERPNext rewrote them."""
+		invoice = create_cancelled_invoice(self.accounts)
+		next_year = f"{self.year + 1}-01-01"
+		try:
+			set_cancellation_time(invoice, f"{next_year} 09:00:00")
+
+			# Cancelled after the key date: booked at the key date on every level.
+			result = self.build()
+			files = self.read_package(result)
+			journal = [row for row in self.read_csv(files, "journal.csv") if row["Belegnummer"] == invoice]
+			self.assertEqual(len(journal), 3, journal)
+			self.assertFalse(any(row["Buchungstext"].startswith("On cancellation") for row in journal))
+			open_items = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
+			self.assertEqual(open_items[invoice]["OffenerBetrag"], "119,00")
+			invoices = {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
+			self.assertIn(invoice, invoices)
+			positions = {
+				row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen_positionen.csv")
+			}
+			self.assertIn(invoice, positions)
+			self.assertTrue(result.protocol.is_balanced)
+
+			# Key date on or after the cancellation: gone, as in ERPNext's ledger.
+			files = self.read_package(build_package(COMPANY, self.from_date, next_year))
+			self.assertNotIn(invoice, {row["Belegnummer"] for row in self.read_csv(files, "journal.csv")})
+			self.assertNotIn(invoice, {row["Beleg"] for row in self.read_csv(files, "opos_debitoren.csv")})
+			self.assertNotIn(
+				invoice, {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
+			)
+		finally:
+			# Back to a cancellation inside the period, so the other tests see one invoice.
+			set_cancellation_time(invoice, f"{self.from_date} 09:00:00")
+			frappe.db.commit()
+
+		files = self.read_package(self.build())
+		self.assertNotIn(invoice, {row["Belegnummer"] for row in self.read_csv(files, "journal.csv")})
+
+	def test_protocol_totals_equal_the_journal_columns(self):
+		"""Review 5: the totals are sums of the CSV cells, not of the unrounded ledger."""
+		from decimal import Decimal
+
+		result = self.build()
+		rows = self.read_csv(self.read_package(result), "journal.csv")
+		debit = sum(Decimal(row["Soll"].replace(",", ".")) for row in rows)
+		credit = sum(Decimal(row["Haben"].replace(",", ".")) for row in rows)
+		self.assertEqual(result.protocol.total_debit, debit)
+		self.assertEqual(result.protocol.total_credit, credit)
 
 	def test_open_items_of_suppliers_are_positive(self):
 		files = self.read_package(self.build())
@@ -775,6 +825,70 @@ def create_sales_invoice(accounts: dict[str, str]) -> str:
 	invoice.insert()
 	invoice.submit()
 	return invoice.name
+
+
+#: Remark of the invoice that review 5 cancels after the key date.
+CANCELLED_INVOICE_REMARK = "Storno nach Stichtag GDPdU"
+
+
+def create_cancelled_invoice(accounts: dict[str, str]) -> str:
+	"""A submitted and cancelled invoice of 100 + 19 % in the current period."""
+	existing = frappe.db.get_value(
+		"Sales Invoice", {"company": COMPANY, "remarks": CANCELLED_INVOICE_REMARK, "docstatus": 2}, "name"
+	)
+	if existing:
+		return existing
+
+	invoice = frappe.get_doc(
+		{
+			"doctype": "Sales Invoice",
+			"company": COMPANY,
+			"customer": CUSTOMER,
+			"posting_date": nowdate(),
+			"due_date": nowdate(),
+			"currency": "EUR",
+			"conversion_rate": 1,
+			"selling_price_list": _price_list("selling"),
+			"price_list_currency": "EUR",
+			"plc_conversion_rate": 1,
+			"debit_to": accounts["1400"],
+			"remarks": CANCELLED_INVOICE_REMARK,
+			"items": [
+				{
+					"item_code": ITEM,
+					"qty": 1,
+					"uom": _uom(),
+					"rate": 100,
+					"income_account": accounts["8400"],
+					"cost_center": _cost_center(),
+				}
+			],
+			"taxes": [
+				{
+					"charge_type": "On Net Total",
+					"account_head": accounts["1776"],
+					"description": "USt 19 %",
+					"rate": 19,
+					"cost_center": _cost_center(),
+				}
+			],
+		}
+	)
+	invoice.insert()
+	invoice.submit()
+	invoice.reload()
+	invoice.cancel()
+	return invoice.name
+
+
+def set_cancellation_time(voucher_no: str, timestamp: str) -> None:
+	"""Date the mirrored GL rows of a cancelled voucher, i.e. the moment of cancellation."""
+	frappe.db.sql(
+		"""UPDATE `tabGL Entry` SET creation = %(timestamp)s
+		WHERE voucher_no = %(voucher_no)s AND is_cancelled = 1
+			AND remarks LIKE 'On cancellation of %%'""",
+		{"timestamp": timestamp, "voucher_no": voucher_no},
+	)
 
 
 def create_purchase_invoice(accounts: dict[str, str]) -> str:

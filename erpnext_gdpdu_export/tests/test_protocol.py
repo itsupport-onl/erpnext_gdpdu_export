@@ -44,6 +44,14 @@ class TestProtocol(unittest.TestCase):
 		self.assertFalse(self.protocol.is_balanced)
 		self.assertEqual(self.protocol.difference, Decimal("0.01"))
 
+	def test_totals_are_sums_of_the_rounded_cells(self):
+		# Review 5: 3 x 3,286 shows as 3 x 3,29 in the CSV, so the total must read 9,87, not 9,86.
+		for _ in range(3):
+			self.protocol.add_amounts(Decimal("3.286"), 0)
+		self.protocol.add_amounts(0, "0.005")
+		self.assertEqual(self.protocol.total_debit, Decimal("9.87"))
+		self.assertEqual(self.protocol.total_credit, Decimal("0.01"))
+
 	def test_float_cents_do_not_drift(self):
 		for _ in range(3):
 			self.protocol.add_amounts(0.1, 0.1)

@@ -1,6 +1,8 @@
 """Payments and their allocation to the settled documents (SPEC.md, stage 2).
 
-Source: submitted ``Payment Entry`` of the period and its reference rows.
+Source: ``Payment Entry`` of the period that were booked at the key date (submitted, or
+cancelled only afterwards; see :func:`~.base.document_booked_condition`) and their
+reference rows.
 """
 
 from __future__ import annotations
@@ -8,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from ..formats import clean_text
-from .base import ExtractionContext, iter_chunks
+from .base import ExtractionContext, document_booked_condition, iter_chunks
 
 _PAYMENTS = """
 	SELECT
@@ -18,7 +20,7 @@ _PAYMENTS = """
 		pe.remarks, pe.creation, pe.owner
 	FROM `tabPayment Entry` pe
 	WHERE pe.company = %(company)s
-		AND pe.docstatus = 1
+		{booked}
 		AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
 	ORDER BY pe.posting_date, pe.name
 """
@@ -29,14 +31,15 @@ _ALLOCATIONS = """
 	FROM `tabPayment Entry Reference` ref
 	INNER JOIN `tabPayment Entry` pe ON pe.name = ref.parent
 	WHERE pe.company = %(company)s
-		AND pe.docstatus = 1
+		{booked}
 		AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
 	ORDER BY ref.parent, ref.idx
 """
 
 
 def iter_rows(ctx: ExtractionContext) -> Iterator[dict]:
-	for payment in iter_chunks(_PAYMENTS, _params(ctx), ctx.chunk_size):
+	query = _PAYMENTS.format(booked=document_booked_condition("pe", "Payment Entry"))
+	for payment in iter_chunks(query, _params(ctx), ctx.chunk_size):
 		yield {
 			"Zahlungsnummer": payment.name,
 			"Buchungsdatum": payment.posting_date,
@@ -58,7 +61,8 @@ def iter_rows(ctx: ExtractionContext) -> Iterator[dict]:
 
 
 def iter_allocations(ctx: ExtractionContext) -> Iterator[dict]:
-	for allocation in iter_chunks(_ALLOCATIONS, _params(ctx), ctx.chunk_size):
+	query = _ALLOCATIONS.format(booked=document_booked_condition("pe", "Payment Entry"))
+	for allocation in iter_chunks(query, _params(ctx), ctx.chunk_size):
 		yield {
 			"ZuordnungsID": allocation.name,
 			"Zahlungsnummer": allocation.parent,

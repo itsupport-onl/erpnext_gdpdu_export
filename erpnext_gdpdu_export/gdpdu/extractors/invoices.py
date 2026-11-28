@@ -1,7 +1,9 @@
 """Document level: outgoing and incoming invoices including their positions.
 
-Source: submitted ``Sales Invoice`` / ``Purchase Invoice`` of the period and
-their item rows (SPEC.md, stage 2). Read-only, chunked.
+Source: ``Sales Invoice`` / ``Purchase Invoice`` of the period that were booked at the
+key date (submitted, or cancelled only afterwards; see
+:func:`~.base.document_booked_condition`) and their item rows (SPEC.md, stage 2).
+Read-only, chunked.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from ..formats import clean_text
-from .base import ExtractionContext, iter_chunks
+from .base import ExtractionContext, document_booked_condition, iter_chunks
 
 _INVOICES = """
 	SELECT
@@ -20,7 +22,7 @@ _INVOICES = """
 		{party_fields}
 	FROM `tab{doctype}` inv
 	WHERE inv.company = %(company)s
-		AND inv.docstatus = 1
+		{booked}
 		AND inv.posting_date BETWEEN %(from_date)s AND %(to_date)s
 	ORDER BY inv.posting_date, inv.name
 """
@@ -33,7 +35,7 @@ _ITEMS = """
 	FROM `tab{item_doctype}` item
 	INNER JOIN `tab{doctype}` inv ON inv.name = item.parent
 	WHERE inv.company = %(company)s
-		AND inv.docstatus = 1
+		{booked}
 		AND inv.posting_date BETWEEN %(from_date)s AND %(to_date)s
 	ORDER BY item.parent, item.idx
 """
@@ -74,12 +76,19 @@ def iter_purchase_invoice_items(ctx: ExtractionContext) -> Iterator[dict]:
 
 
 def _fetch_invoices(ctx: ExtractionContext, doctype: str, party_fields: str):
-	query = _INVOICES.format(doctype=doctype, party_fields=party_fields)
+	query = _INVOICES.format(
+		doctype=doctype, party_fields=party_fields, booked=document_booked_condition("inv", doctype)
+	)
 	return iter_chunks(query, _params(ctx), ctx.chunk_size)
 
 
 def _fetch_items(ctx: ExtractionContext, doctype: str, item_doctype: str, account_field: str):
-	query = _ITEMS.format(doctype=doctype, item_doctype=item_doctype, account_field=account_field)
+	query = _ITEMS.format(
+		doctype=doctype,
+		item_doctype=item_doctype,
+		account_field=account_field,
+		booked=document_booked_condition("inv", doctype),
+	)
 	return iter_chunks(query, _params(ctx), ctx.chunk_size)
 
 

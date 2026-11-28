@@ -12,14 +12,14 @@ import datetime
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from .formats import format_date
+from .formats import format_date, round_amount
 
 MAX_WARNING_SAMPLES = 5
 
 
 def format_amount_de(value) -> str:
 	"""Return an amount in German notation: 1.234.567,89."""
-	number = Decimal(str(value or 0)).quantize(Decimal("0.01"))
+	number = round_amount(value or 0)
 	formatted = f"{number:,.2f}"
 	return formatted.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
 
@@ -119,8 +119,13 @@ class Protocol:
 		)
 
 	def add_amounts(self, debit, credit) -> None:
-		self.total_debit += Decimal(str(debit or 0))
-		self.total_credit += Decimal(str(credit or 0))
+		"""Add one journal row, rounded exactly like its CSV cells (:func:`round_amount`).
+
+		Summing the unrounded ledger values would let the totals drift from the column
+		totals of journal.csv by cents once many rows carry more than two decimals.
+		"""
+		self.total_debit += round_amount(debit or 0)
+		self.total_credit += round_amount(credit or 0)
 
 	@property
 	def difference(self) -> Decimal:

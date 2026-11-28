@@ -20,6 +20,54 @@ DEFAULT_CHUNK_SIZE = 5000
 #: The query's params must carry ``finance_book`` (see :attr:`ExtractionContext.finance_book`).
 FINANCE_BOOK_CONDITION = "AND IFNULL(gle.finance_book, '') IN ('', %(finance_book)s)"
 
+#: ``remarks`` of the mirrored rows ERPNext inserts when a voucher is cancelled. The
+#: doubled percent sign survives ``str.format`` and becomes a LIKE wildcard in pymysql.
+REVERSAL_REMARK = "On cancellation of %%"
+
+
+def cancelled_after_key_date(voucher_type: str, voucher_no: str) -> str:
+	"""SQL predicate: the voucher named by the two SQL expressions was cancelled after ``to_date``.
+
+	ERPNext's classic ledger cancels a voucher by flagging its rows ``is_cancelled = 1``
+	and inserting mirrored rows with the same flag and the same posting date; only the
+	mirrored rows' ``creation`` records when that happened. The export shows the books as
+	they stood at the key date: a voucher cancelled afterwards was booked then. Without
+	mirrored rows the predicate is NULL, i.e. false, and the voucher stays hidden. The
+	query's params must carry ``to_date``.
+	"""
+	return f"""(
+			SELECT DATE(MIN(rev.creation)) FROM `tabGL Entry` rev
+			WHERE rev.voucher_type = {voucher_type} AND rev.voucher_no = {voucher_no}
+				AND rev.is_cancelled = 1 AND rev.remarks LIKE '{REVERSAL_REMARK}'
+		) > %(to_date)s"""
+
+
+#: SQL fragment for GL queries: rows that were booked at the key date. Live rows always,
+#: rows of a cancelled voucher only if the cancellation came after ``to_date``, and then
+#: only the original rows, never the mirrored ones. A voucher cancelled on or before the
+#: key date disappears entirely, as in ERPNext's own ledger reports. The immutable ledger
+#: of ERPNext v16 posts mirrored rows as live entries on the cancellation date instead,
+#: which needs no special case.
+GL_ENTRY_BOOKED_CONDITION = f"""AND (
+			IFNULL(gle.is_cancelled, 0) = 0
+			OR (
+				IFNULL(gle.remarks, '') NOT LIKE '{REVERSAL_REMARK}'
+				AND {cancelled_after_key_date('gle.voucher_type', 'gle.voucher_no')}
+			)
+		)"""
+
+
+def document_booked_condition(alias: str, doctype: str) -> str:
+	"""SQL fragment for document queries: submitted, or cancelled only after the key date.
+
+	Keeps the document level (invoices, payments) consistent with journal and open items:
+	a document whose GL rows count at the key date is listed as a document as well.
+	"""
+	return (
+		f"AND ({alias}.docstatus = 1 OR ({alias}.docstatus = 2 "
+		f"AND {cancelled_after_key_date(repr(doctype), f'{alias}.name')}))"
+	)
+
 
 def iter_chunks(query: str, params: dict, chunk_size: int):
 	"""Yield rows of ``query`` in chunks; the query must be written without LIMIT."""

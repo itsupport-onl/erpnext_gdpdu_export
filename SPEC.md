@@ -7,10 +7,32 @@ Alle Tabellen: VariableLength, UTF-8, `;`, CRLF, Kopfzeile (Range From=2),
 DecimalSymbol `,`, DigitGroupingSymbol `.` (nur Deklaration — Daten enthalten
 keine Tausendertrenner), Datum `YYYYMMDD`, Beträge Numeric Accuracy 2.
 
+## Stichtagsprinzip bei Stornierungen
+
+Maßgeblich ist der Buchungsstand am Ende des Zeitraums („bis“, Stichtag). ERPNext
+storniert im klassischen Hauptbuch, indem es die GL Entries des Belegs mit
+`is_cancelled = 1` markiert und Gegenbuchungen mit demselben Buchungsdatum und derselben
+Markierung einfügt (`remarks` „On cancellation of …“); den Stornozeitpunkt verrät nur
+deren `creation`. Daraus folgt für alle Tabellen:
+
+- Ein Beleg, der **bis zum Stichtag** storniert wurde, erscheint nicht — wie in den
+  Hauptbuchberichten von ERPNext (Original und Gegenbuchung heben sich auf).
+- Ein Beleg, der **erst nach dem Stichtag** storniert wurde, war zum Stichtag gebucht und
+  bleibt mit seinen ursprünglichen Buchungen im Journal, in den offenen Posten, bei den
+  Geschäftspartnern mit Bewegung und auf Belegebene (Rechnungen, Zahlungen,
+  Zahlungszuordnungen). Seine Gegenbuchungen gehören nicht in den Zeitraum.
+- Ohne auffindbare Gegenbuchung bleibt ein als storniert markierter Beleg ausgeblendet.
+
+Mit dem unveränderlichen Hauptbuch von ERPNext v16 (*Accounts Settings → Enable Immutable
+Ledger*) sind Gegenbuchungen reguläre Buchungen zum Stornodatum; die Regel greift dann von
+selbst. Im klassischen Hauptbuch tragen die Gegenbuchungen das ursprüngliche
+Buchungsdatum, sodass ein zeitraumübergreifender Storno in keinem späteren Zeitraum als
+Buchung erscheint — ERPNext selbst zeigt ihn dort ebenfalls nicht.
+
 ## journal.csv — Buchungsjournal
 
 Quelle: `GL Entry`, Filter `company`, `posting_date` in [von, bis],
-`is_cancelled = 0`. Sortierung: `posting_date, creation, name`.
+zum Stichtag gebucht (siehe Stichtagsprinzip). Sortierung: `posting_date, creation, name`.
 
 | Spalte | Typ | Quelle (GL Entry) | Bemerkung |
 |---|---|---|---|
@@ -33,7 +55,10 @@ Quelle: `GL Entry`, Filter `company`, `posting_date` in [von, bis],
 | ErfasstUm | AlphaNumeric + Map HH:MM:SS | `creation` (Zeitanteil) | Zeit-Typ gem. Standard v1.6 |
 | ErfasstVon | AlphaNumeric | `owner` | GoBD: Nachvollziehbarkeit |
 
-Invariante: Σ Soll = Σ Haben über den gesamten Export (Test + Prüfprotokoll).
+Invariante: Σ Soll = Σ Haben über den gesamten Export (Test + Prüfprotokoll). Das
+Prüfprotokoll summiert die je Zeile kaufmännisch auf zwei Nachkommastellen gerundeten
+Beträge, also genau die Werte der CSV-Zellen; Summe Soll und Summe Haben entsprechen damit
+den Spaltensummen von journal.csv auf den Cent.
 
 **ForeignKeys des Journals.** Deklariert wird nur `Konto → Kontenplan`. Für
 `Gegenpartei` ist *kein* ForeignKey deklariert: die Spalte zeigt je nach
@@ -170,8 +195,9 @@ Beträge: Spalten ohne Zusatz stehen in **Belegwährung**, Spalten mit dem Zusat
 
 ### ausgangsrechnungen.csv
 
-Quelle: `Sales Invoice`, Filter `company`, `docstatus = 1`, `posting_date` in
-[von, bis]. Sortierung: `posting_date, name`.
+Quelle: `Sales Invoice`, Filter `company`, zum Stichtag gebucht (`docstatus = 1` oder erst
+nach dem Stichtag storniert, siehe Stichtagsprinzip), `posting_date` in [von, bis].
+Sortierung: `posting_date, name`.
 
 | Spalte | Typ | Quelle | Bemerkung |
 |---|---|---|---|
@@ -233,8 +259,8 @@ Wie die Ausgangsseite, statt `Ertragskonto` das **Aufwandskonto**
 
 ### zahlungen.csv
 
-Quelle: `Payment Entry`, Filter `company`, `docstatus = 1`, `posting_date` in
-[von, bis].
+Quelle: `Payment Entry`, Filter `company`, zum Stichtag gebucht (wie Rechnungen),
+`posting_date` in [von, bis].
 
 | Spalte | Typ | Quelle | Bemerkung |
 |---|---|---|---|
@@ -270,7 +296,7 @@ Prüferfrage „welche Zahlung tilgt welche Rechnung".
 
 Offene Posten **zum Stichtag „bis"**, aus dem Journal gerechnet (nicht aus dem
 tagesaktuellen Saldo): Summe `debit - credit` je Partei, Beleg und Konto über
-alle GL Entries mit `posting_date <= bis`, `is_cancelled = 0` und
+alle GL Entries mit `posting_date <= bis`, zum Stichtag gebucht (Stichtagsprinzip) und
 `party_type = Customer` bzw. `Supplier` auf Konten mit `account_type`
 `Receivable` bzw. `Payable`. Gruppiert wird nach `against_voucher` (ERPNext
 verweist damit von Zahlung/Gutschrift auf die Ursprungsrechnung), ersatzweise
