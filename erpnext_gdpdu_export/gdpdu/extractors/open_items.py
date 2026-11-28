@@ -26,11 +26,13 @@ _ACCOUNT_TYPES = {CUSTOMER: "Receivable", SUPPLIER: "Payable"}
 #: :data:`~.base.GL_ENTRY_BOOKED_CONDITION`: cancellation in the classic ledger flags the
 #: rows ``delinked`` and adds one mirrored row per ledger row; a voucher cancelled after the
 #: key date keeps its original rows. ERPNext writes the mirrored ledger rows before it
-#: rewrites the GL remarks, so they carry the voucher's own remark and no mark of their own.
-#: What tells them apart is the moment of cancellation: ERPNext first delinks the original
-#: rows (setting their ``modified``), then inserts the mirrored rows. An original row was
-#: therefore created before the earliest delinking of the voucher's rows, a mirrored row
-#: after it. This holds however the rows look: for identical legs of a transfer with
+#: rewrites the GL remarks, so they carry the voucher's own remark and no mark of their own,
+#: and its cancellation loop delinks row by row, touching ``modified`` of rows it already
+#: inserted, so neither remark nor ``modified`` nor booking attributes tell them apart. The
+#: order of creation does: every original row exists before the cancellation inserts the
+#: first mirrored row, and each original is mirrored exactly once, so of a cancelled
+#: voucher's delinked rows the earlier half are the originals and the later half the
+#: mirrored rows. This holds however the rows look: for identical legs of a transfer with
 #: "Merge Similar Account Heads" switched off as well as for legs that differ only in a
 #: custom accounting dimension. Rows delinked for other reasons (unreconciliation) have no
 #: mirrored GL rows and stay hidden.
@@ -38,8 +40,14 @@ _BOOKED = f"""AND (
 		IFNULL(ple.delinked, 0) = 0
 		OR (
 			{cancelled_after_key_date("ple.voucher_type", "ple.voucher_no")}
-			AND ple.creation < (
-				SELECT MIN(cancelled.modified) FROM `tabPayment Ledger Entry` cancelled
+			AND 2 * (
+				SELECT COUNT(*) FROM `tabPayment Ledger Entry` earlier
+				WHERE earlier.voucher_type = ple.voucher_type
+					AND earlier.voucher_no = ple.voucher_no
+					AND earlier.delinked = 1
+					AND earlier.creation < ple.creation
+			) < (
+				SELECT COUNT(*) FROM `tabPayment Ledger Entry` cancelled
 				WHERE cancelled.voucher_type = ple.voucher_type
 					AND cancelled.voucher_no = ple.voucher_no
 					AND cancelled.delinked = 1

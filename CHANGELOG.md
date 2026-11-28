@@ -46,9 +46,13 @@
   Zusammenführung „Merge Similar Account Heads“) oder bei Zeilen, die sich nur in einer
   benutzerdefinierten Buchhaltungsdimension unterscheiden, eine Originalzeile verwerfen; ein
   neutraler Beleg erschien dann nach einem Storno jenseits des Stichtags mit 100 offen.
-  Gegenbuchungen werden jetzt am Stornozeitpunkt erkannt: ERPNext entkoppelt zuerst die
-  Originalzeilen und fügt danach die Gegenbuchungen ein, Originale sind also vor der
-  frühesten Entkopplung des Belegs entstanden. Regressionen für beide Konfigurationen.
+  Gegenbuchungen werden jetzt an der Reihenfolge der Anlage erkannt: Alle Originalzeilen
+  entstehen vor der ersten Gegenbuchung und jede wird genau einmal gespiegelt, also ist die
+  nach `creation` frühere Hälfte der entkoppelten Zeilen eines Belegs Original. Ein
+  Zwischenstand über die früheste Entkopplung (`modified`) war nicht haltbar, weil die
+  Stornoschleife von ERPNext bereits eingefügte Gegenbuchungen erneut entkoppelt.
+  Regressionen für beide Konfigurationen und für einen Beleg mit vier Zeilen, bei dem die
+  Schleife mehrfach läuft.
 - Zweite Nachprüfung zu den offenen Posten: (1) Eine Rechnung ohne Finanzbuch und ihre
   ausgleichende Journalbuchung im Standard-Finanzbuch erschienen getrennt als +119 und −119,
   weil die Zielrechnung nur bei identischem Finanzbuch erkannt wurde; die Suche nach der

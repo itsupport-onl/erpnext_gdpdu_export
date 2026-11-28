@@ -302,13 +302,15 @@ Offene Posten **zum Stichtag „bis"**, aus dem Zahlungs-Hauptbuch gerechnet (`P
 Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je Partei,
 Beleg und Konto über alle Zeilen mit `posting_date <= bis`, zum Stichtag gebucht
 (Stichtagsprinzip, dort über `delinked` statt `is_cancelled`; die Gegenbuchungen tragen
-im Zahlungs-Hauptbuch den Belegtext und kein eigenes Kennzeichen — sie werden am
-Stornozeitpunkt erkannt: ERPNext entkoppelt beim Storno zuerst die Originalzeilen, setzt
-also deren `modified`, und fügt danach die Gegenbuchungen ein; eine Zeile, deren `creation`
-vor der frühesten Entkopplung des Belegs liegt, ist Original, jede spätere Gegenbuchung.
-Das gilt unabhängig von den Buchungsmerkmalen, auch für identische Zeilen bei
-abgeschalteter Zusammenführung („Merge Similar Account Heads“) oder für Zeilen, die sich
-nur in einer benutzerdefinierten Buchhaltungsdimension unterscheiden),
+im Zahlungs-Hauptbuch den Belegtext und kein eigenes Kennzeichen, und die Stornoschleife
+von ERPNext entkoppelt Zeile für Zeile, wobei sie auch das `modified` bereits eingefügter
+Gegenbuchungen erneut setzt — erkannt werden sie an der Reihenfolge der Anlage: alle
+Originalzeilen entstehen vor der ersten Gegenbuchung und jede wird genau einmal gespiegelt,
+also ist von den entkoppelten Zeilen eines Belegs die nach `creation` frühere Hälfte
+Original, die spätere Hälfte Gegenbuchung. Das gilt unabhängig von den
+Buchungsmerkmalen, auch für identische Zeilen bei abgeschalteter Zusammenführung („Merge
+Similar Account Heads“) oder für Zeilen, die sich nur in einer benutzerdefinierten
+Buchhaltungsdimension unterscheiden),
 maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
 Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.

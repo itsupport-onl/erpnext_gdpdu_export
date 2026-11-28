@@ -615,11 +615,22 @@ class TestGDPdUExport(AppTestCase):
 		"""Follow-up: with "Merge Similar Account Heads" off, identical legs stay two rows.
 
 		Nothing but the amount's sign tells the legs apart, so no comparison of booking
-		attributes can pair an original with its mirrored row; the moment of cancellation can.
+		attributes can pair an original with its mirrored row; the order of creation can.
 		"""
 		with accounts_setting("merge_similar_account_heads", 0):
 			transfer = create_neutral_transfer(self.accounts, 100, legs=({}, {}))
 		self._assert_transfer_stays_settled(transfer)
+
+	def test_neutral_transfer_with_two_pairs_of_legs_when_merging_is_off(self):
+		"""Follow-up: ERPNext's cancellation loop runs once per row and delinks again.
+
+		With four rows the loop runs four times; every pass delinks all rows of the same
+		allocation, the mirrored rows already inserted included, so their ``modified`` ends
+		up at the last pass and is no anchor. The order of creation still is.
+		"""
+		with accounts_setting("merge_similar_account_heads", 0):
+			transfer = create_neutral_transfer(self.accounts, 100, legs=({}, {}), pairs=2)
+		self._assert_transfer_stays_settled(transfer, rows=4)
 
 	def test_neutral_transfer_between_values_of_a_custom_dimension(self):
 		"""Follow-up: legs that differ only in a custom accounting dimension (here: Branch)."""
@@ -631,14 +642,14 @@ class TestGDPdUExport(AppTestCase):
 				)
 			self._assert_transfer_stays_settled(transfer)
 
-	def _assert_transfer_stays_settled(self, transfer: str) -> None:
+	def _assert_transfer_stays_settled(self, transfer: str, rows: int = 2) -> None:
 		"""A neutral transfer shows no open item before, at or after its later cancellation."""
 		next_year = f"{self.year + 1}-01-01"
 		originals = frappe.get_all(
 			"Payment Ledger Entry", {"voucher_no": transfer}, pluck="name", order_by="creation"
 		)
 		try:
-			self.assertEqual(len(originals), 2)
+			self.assertEqual(len(originals), rows)
 			# The legs are written one after the other; widen the gap, keeping both before the cancel.
 			frappe.db.sql(
 				"UPDATE `tabPayment Ledger Entry` SET creation = creation - INTERVAL 1 SECOND"
@@ -649,7 +660,18 @@ class TestGDPdUExport(AppTestCase):
 			self.assertIsNone(self._open_amount(files, transfer))
 
 			frappe.get_doc("Journal Entry", transfer).cancel()
-			set_cancellation_time(transfer, f"{next_year} 09:00:00", original_rows=originals)
+			# What the last pass of ERPNext's cancellation loop leaves behind: every row of the
+			# voucher, mirrored rows included, modified at the same moment.
+			frappe.db.sql(
+				"""UPDATE `tabPayment Ledger Entry` SET modified = (
+					SELECT MAX(latest.modified) FROM (SELECT modified FROM `tabPayment Ledger Entry`
+						WHERE voucher_no = %(voucher)s) latest
+				) WHERE voucher_no = %(voucher)s""",
+				{"voucher": transfer},
+			)
+			# Only the GL rows date the cancellation; the ledger rows keep their real timestamps,
+			# so the test sees exactly what ERPNext leaves behind.
+			set_cancellation_time(transfer, f"{next_year} 09:00:00", ledger_rows=False)
 
 			# Key date before the cancellation: both legs are in the books, they still cancel out.
 			files = self.read_package(self.build())
@@ -658,7 +680,7 @@ class TestGDPdUExport(AppTestCase):
 			files = self.read_package(build_package(COMPANY, self.from_date, next_year))
 			self.assertIsNone(self._open_amount(files, transfer))
 		finally:
-			set_cancellation_time(transfer, str(now_datetime()), original_rows=originals)
+			set_cancellation_time(transfer, str(now_datetime()), ledger_rows=False)
 			remove_voucher("Journal Entry", transfer)
 			frappe.db.commit()
 
@@ -1267,13 +1289,39 @@ def create_settling_journal_entry(
 	return entry.name
 
 
-def create_neutral_transfer(accounts: dict[str, str], amount: float, legs: tuple[dict, dict]) -> str:
-	"""A journal entry moving ``amount`` of the customer's receivable between two legs.
+def create_neutral_transfer(
+	accounts: dict[str, str], amount: float, legs: tuple[dict, dict], pairs: int = 1
+) -> str:
+	"""A journal entry moving the customer's receivable between two legs, ``pairs`` times.
 
 	``legs`` are the attributes that tell the debit and the credit leg apart (cost centre,
-	a custom dimension, or nothing at all).
+	a custom dimension, or nothing at all). Each further pair moves half the amount of the
+	one before.
 	"""
 	debit_leg, credit_leg = legs
+	rows = []
+	for pair in range(pairs):
+		pair_amount = amount / (2**pair)
+		rows.append(
+			{
+				"account": accounts["1400"],
+				"party_type": "Customer",
+				"party": CUSTOMER,
+				"debit_in_account_currency": pair_amount,
+				"cost_center": _cost_center(),
+				**debit_leg,
+			}
+		)
+		rows.append(
+			{
+				"account": accounts["1400"],
+				"party_type": "Customer",
+				"party": CUSTOMER,
+				"credit_in_account_currency": pair_amount,
+				"cost_center": _cost_center(),
+				**credit_leg,
+			}
+		)
 	entry = frappe.get_doc(
 		{
 			"doctype": "Journal Entry",
@@ -1281,24 +1329,7 @@ def create_neutral_transfer(accounts: dict[str, str], amount: float, legs: tuple
 			"company": COMPANY,
 			"posting_date": nowdate(),
 			"user_remark": "Neutrale Umbuchung GDPdU",
-			"accounts": [
-				{
-					"account": accounts["1400"],
-					"party_type": "Customer",
-					"party": CUSTOMER,
-					"debit_in_account_currency": amount,
-					"cost_center": _cost_center(),
-					**debit_leg,
-				},
-				{
-					"account": accounts["1400"],
-					"party_type": "Customer",
-					"party": CUSTOMER,
-					"credit_in_account_currency": amount,
-					"cost_center": _cost_center(),
-					**credit_leg,
-				},
-			],
+			"accounts": rows,
 		}
 	)
 	entry.insert()
@@ -1378,12 +1409,14 @@ def set_cancellation_time(
 	timestamp: str,
 	posting_date: str | None = None,
 	original_rows: list[str] | None = None,
+	ledger_rows: bool = True,
 ) -> None:
 	"""Date the mirrored ledger rows of a cancelled voucher, i.e. the moment of cancellation.
 
 	``posting_date`` moves the mirrored rows' posting date as well, which the immutable
 	ledger sets to the cancellation date. ``original_rows`` names the payment ledger rows
 	that existed before the cancellation; without it the mirrored rows are picked by sign.
+	``ledger_rows=False`` leaves the payment ledger alone and dates the GL rows only.
 	"""
 	params = {"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no}
 	frappe.db.sql(
@@ -1392,6 +1425,8 @@ def set_cancellation_time(
 		WHERE voucher_no = %(voucher_no)s AND remarks LIKE 'On cancellation of %%'""",
 		params,
 	)
+	if not ledger_rows:
+		return
 	# The payment ledger keeps the voucher's remark. Receivable rows of an invoice are
 	# positive, of a received payment negative; the mirrored rows carry the opposite sign.
 	if original_rows:
