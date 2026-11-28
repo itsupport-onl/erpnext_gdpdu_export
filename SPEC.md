@@ -302,11 +302,13 @@ Offene Posten **zum Stichtag „bis"**, aus dem Zahlungs-Hauptbuch gerechnet (`P
 Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je Partei,
 Beleg und Konto über alle Zeilen mit `posting_date <= bis`, zum Stichtag gebucht
 (Stichtagsprinzip, dort über `delinked` statt `is_cancelled`; die Gegenbuchungen tragen
-im Zahlungs-Hauptbuch den Belegtext und werden je Zuordnung als die spätere Zeile mit
-umgekehrtem Vorzeichen erkannt — eine Zuordnung ist der vollständige
-Zusammenführungsschlüssel von ERPNext: Zielbeleg, Konto, Partei, Kostenstelle, Projekt und
-Finanzbuch, damit die beiden Zeilen einer neutralen Umbuchung zwischen Kostenstellen oder
-Projekten nicht für Original und Gegenbuchung gehalten werden),
+im Zahlungs-Hauptbuch den Belegtext und kein eigenes Kennzeichen — sie werden am
+Stornozeitpunkt erkannt: ERPNext entkoppelt beim Storno zuerst die Originalzeilen, setzt
+also deren `modified`, und fügt danach die Gegenbuchungen ein; eine Zeile, deren `creation`
+vor der frühesten Entkopplung des Belegs liegt, ist Original, jede spätere Gegenbuchung.
+Das gilt unabhängig von den Buchungsmerkmalen, auch für identische Zeilen bei
+abgeschalteter Zusammenführung („Merge Similar Account Heads“) oder für Zeilen, die sich
+nur in einer benutzerdefinierten Buchhaltungsdimension unterscheiden),
 maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
 Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.

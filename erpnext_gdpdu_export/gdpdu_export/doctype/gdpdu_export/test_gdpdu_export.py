@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
@@ -62,6 +63,8 @@ FINANCE_BOOK_DEFAULT = "_Test GDPdU Handelsbilanz"
 FINANCE_BOOK_TAX = "_Test GDPdU Steuerbilanz"
 #: Second cost centre, for a neutral transfer of a receivable between cost centres.
 SECOND_COST_CENTER = "_Test GDPdU Kostenstelle B"
+#: Two values of a custom accounting dimension (ERPNext's Branch), for a transfer between them.
+BRANCHES = ("_Test GDPdU Filiale Nord", "_Test GDPdU Filiale Sued")
 
 ACCOUNTS = (
 	("0490", "Betriebsausstattung GDPdU", "Asset", "Fixed Asset"),
@@ -600,20 +603,47 @@ class TestGDPdUExport(AppTestCase):
 		through the cost centre. Cancelled after the key date, the later leg must not be
 		taken for the mirrored row of the earlier one, which left +100 open.
 		"""
-		next_year = f"{self.year + 1}-01-01"
-		transfer = None
-		originals: list[str] = []
-		try:
-			transfer = create_neutral_transfer(self.accounts, 100)
-			originals = frappe.get_all(
-				"Payment Ledger Entry", {"voucher_no": transfer}, pluck="name", order_by="creation"
+		with accounts_setting("merge_similar_account_heads", 1):
+			transfer = create_neutral_transfer(
+				self.accounts,
+				100,
+				legs=({"cost_center": _cost_center()}, {"cost_center": _second_cost_center()}),
 			)
+		self._assert_transfer_stays_settled(transfer)
+
+	def test_neutral_transfer_with_identical_legs_when_merging_is_off(self):
+		"""Follow-up: with "Merge Similar Account Heads" off, identical legs stay two rows.
+
+		Nothing but the amount's sign tells the legs apart, so no comparison of booking
+		attributes can pair an original with its mirrored row; the moment of cancellation can.
+		"""
+		with accounts_setting("merge_similar_account_heads", 0):
+			transfer = create_neutral_transfer(self.accounts, 100, legs=({}, {}))
+		self._assert_transfer_stays_settled(transfer)
+
+	def test_neutral_transfer_between_values_of_a_custom_dimension(self):
+		"""Follow-up: legs that differ only in a custom accounting dimension (here: Branch)."""
+		with accounting_dimension("Branch") as fieldname:
+			north, south = (create_branch(name) for name in BRANCHES)
+			with accounts_setting("merge_similar_account_heads", 1):
+				transfer = create_neutral_transfer(
+					self.accounts, 100, legs=({fieldname: north}, {fieldname: south})
+				)
+			self._assert_transfer_stays_settled(transfer)
+
+	def _assert_transfer_stays_settled(self, transfer: str) -> None:
+		"""A neutral transfer shows no open item before, at or after its later cancellation."""
+		next_year = f"{self.year + 1}-01-01"
+		originals = frappe.get_all(
+			"Payment Ledger Entry", {"voucher_no": transfer}, pluck="name", order_by="creation"
+		)
+		try:
 			self.assertEqual(len(originals), 2)
-			# The legs are written one after the other; make the gap visible.
+			# The legs are written one after the other; widen the gap, keeping both before the cancel.
 			frappe.db.sql(
-				"UPDATE `tabPayment Ledger Entry` SET creation = creation + INTERVAL 1 SECOND"
+				"UPDATE `tabPayment Ledger Entry` SET creation = creation - INTERVAL 1 SECOND"
 				" WHERE name = %s",
-				originals[-1],
+				originals[0],
 			)
 			files = self.read_package(self.build())
 			self.assertIsNone(self._open_amount(files, transfer))
@@ -628,8 +658,7 @@ class TestGDPdUExport(AppTestCase):
 			files = self.read_package(build_package(COMPANY, self.from_date, next_year))
 			self.assertIsNone(self._open_amount(files, transfer))
 		finally:
-			if originals:
-				set_cancellation_time(transfer, str(now_datetime()), original_rows=originals)
+			set_cancellation_time(transfer, str(now_datetime()), original_rows=originals)
 			remove_voucher("Journal Entry", transfer)
 			frappe.db.commit()
 
@@ -973,7 +1002,12 @@ def _item_group() -> str:
 
 
 def _cost_center() -> str:
-	return frappe.db.get_value("Cost Center", {"company": COMPANY, "is_group": 0}, "name")
+	"""The company's main cost centre (never the second one of the transfer tests)."""
+	return frappe.db.get_value("Company", COMPANY, "cost_center") or frappe.db.get_value(
+		"Cost Center",
+		{"company": COMPANY, "is_group": 0, "name": ["!=", f"{SECOND_COST_CENTER} - {ABBR}"]},
+		"name",
+	)
 
 
 def _second_cost_center() -> str:
@@ -1233,15 +1267,20 @@ def create_settling_journal_entry(
 	return entry.name
 
 
-def create_neutral_transfer(accounts: dict[str, str], amount: float) -> str:
-	"""A journal entry moving ``amount`` of the customer's receivable between two cost centres."""
+def create_neutral_transfer(accounts: dict[str, str], amount: float, legs: tuple[dict, dict]) -> str:
+	"""A journal entry moving ``amount`` of the customer's receivable between two legs.
+
+	``legs`` are the attributes that tell the debit and the credit leg apart (cost centre,
+	a custom dimension, or nothing at all).
+	"""
+	debit_leg, credit_leg = legs
 	entry = frappe.get_doc(
 		{
 			"doctype": "Journal Entry",
 			"voucher_type": "Journal Entry",
 			"company": COMPANY,
 			"posting_date": nowdate(),
-			"user_remark": "Umbuchung zwischen Kostenstellen GDPdU",
+			"user_remark": "Neutrale Umbuchung GDPdU",
 			"accounts": [
 				{
 					"account": accounts["1400"],
@@ -1249,13 +1288,15 @@ def create_neutral_transfer(accounts: dict[str, str], amount: float) -> str:
 					"party": CUSTOMER,
 					"debit_in_account_currency": amount,
 					"cost_center": _cost_center(),
+					**debit_leg,
 				},
 				{
 					"account": accounts["1400"],
 					"party_type": "Customer",
 					"party": CUSTOMER,
 					"credit_in_account_currency": amount,
-					"cost_center": _second_cost_center(),
+					"cost_center": _cost_center(),
+					**credit_leg,
 				},
 			],
 		}
@@ -1263,6 +1304,45 @@ def create_neutral_transfer(accounts: dict[str, str], amount: float) -> str:
 	entry.insert()
 	entry.submit()
 	return entry.name
+
+
+@contextmanager
+def accounts_setting(fieldname: str, value):
+	"""Temporarily set one Accounts Settings switch."""
+	previous = frappe.db.get_single_value("Accounts Settings", fieldname)
+	frappe.db.set_single_value("Accounts Settings", fieldname, value)
+	frappe.clear_cache(doctype="Accounts Settings")
+	try:
+		yield
+	finally:
+		frappe.db.set_single_value("Accounts Settings", fieldname, previous)
+		frappe.clear_cache(doctype="Accounts Settings")
+
+
+@contextmanager
+def accounting_dimension(document_type: str):
+	"""A custom accounting dimension on ``document_type`` for the duration of the block.
+
+	Yields its fieldname. ERPNext adds the field to every accounting doctype on insert and
+	removes it again on delete (synchronously under the test runner).
+	"""
+	existing = frappe.db.get_value("Accounting Dimension", {"document_type": document_type}, "fieldname")
+	if existing:
+		yield existing
+		return
+	dimension = frappe.get_doc({"doctype": "Accounting Dimension", "document_type": document_type})
+	dimension.insert()
+	try:
+		yield dimension.fieldname
+	finally:
+		frappe.delete_doc("Accounting Dimension", dimension.name, force=True)
+		frappe.clear_cache()
+
+
+def create_branch(name: str) -> str:
+	if not frappe.db.exists("Branch", name):
+		frappe.get_doc({"doctype": "Branch", "branch": name}).insert()
+	return name
 
 
 def reconcile(invoice: str, payment: str) -> None:

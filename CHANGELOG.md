@@ -41,6 +41,14 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Dritte Nachprüfung zu den offenen Posten: Die Stornoerkennung verglich Original und
+  Gegenbuchung anhand von Buchungsmerkmalen und konnte bei identischen Zeilen (abgeschaltete
+  Zusammenführung „Merge Similar Account Heads“) oder bei Zeilen, die sich nur in einer
+  benutzerdefinierten Buchhaltungsdimension unterscheiden, eine Originalzeile verwerfen; ein
+  neutraler Beleg erschien dann nach einem Storno jenseits des Stichtags mit 100 offen.
+  Gegenbuchungen werden jetzt am Stornozeitpunkt erkannt: ERPNext entkoppelt zuerst die
+  Originalzeilen und fügt danach die Gegenbuchungen ein, Originale sind also vor der
+  frühesten Entkopplung des Belegs entstanden. Regressionen für beide Konfigurationen.
 - Zweite Nachprüfung zu den offenen Posten: (1) Eine Rechnung ohne Finanzbuch und ihre
   ausgleichende Journalbuchung im Standard-Finanzbuch erschienen getrennt als +119 und −119,
   weil die Zielrechnung nur bei identischem Finanzbuch erkannt wurde; die Suche nach der

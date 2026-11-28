@@ -24,31 +24,25 @@ _ACCOUNT_TYPES = {CUSTOMER: "Receivable", SUPPLIER: "Payable"}
 
 #: Rows that were booked at the key date, the payment-ledger twin of
 #: :data:`~.base.GL_ENTRY_BOOKED_CONDITION`: cancellation in the classic ledger flags the
-#: rows ``delinked`` and adds one mirrored row per allocation; a voucher cancelled after the
+#: rows ``delinked`` and adds one mirrored row per ledger row; a voucher cancelled after the
 #: key date keeps its original rows. ERPNext writes the mirrored ledger rows before it
-#: rewrites the GL remarks, so they carry the voucher's own remark; a mirrored row is told
-#: apart as the later row of its allocation with the reversed amount. An allocation is the
-#: full merge key ERPNext keeps ledger rows apart by (settled document, account, party, cost
-#: centre, project and finance book), so the two legs of a neutral transfer between cost
-#: centres or projects are not mistaken for an original and its mirror. Rows delinked for
-#: other reasons (unreconciliation) have no mirrored GL rows and stay hidden.
+#: rewrites the GL remarks, so they carry the voucher's own remark and no mark of their own.
+#: What tells them apart is the moment of cancellation: ERPNext first delinks the original
+#: rows (setting their ``modified``), then inserts the mirrored rows. An original row was
+#: therefore created before the earliest delinking of the voucher's rows, a mirrored row
+#: after it. This holds however the rows look: for identical legs of a transfer with
+#: "Merge Similar Account Heads" switched off as well as for legs that differ only in a
+#: custom accounting dimension. Rows delinked for other reasons (unreconciliation) have no
+#: mirrored GL rows and stay hidden.
 _BOOKED = f"""AND (
 		IFNULL(ple.delinked, 0) = 0
 		OR (
 			{cancelled_after_key_date("ple.voucher_type", "ple.voucher_no")}
-			AND NOT EXISTS (
-				SELECT 1 FROM `tabPayment Ledger Entry` orig
-				WHERE orig.voucher_type = ple.voucher_type AND orig.voucher_no = ple.voucher_no
-					AND orig.against_voucher_type = ple.against_voucher_type
-					AND orig.against_voucher_no = ple.against_voucher_no
-					AND orig.account = ple.account
-					AND IFNULL(orig.party, '') = IFNULL(ple.party, '')
-					AND IFNULL(orig.cost_center, '') = IFNULL(ple.cost_center, '')
-					AND IFNULL(orig.project, '') = IFNULL(ple.project, '')
-					AND IFNULL(orig.finance_book, '') = IFNULL(ple.finance_book, '')
-					AND orig.delinked = 1
-					AND orig.amount = -ple.amount
-					AND orig.creation < ple.creation
+			AND ple.creation < (
+				SELECT MIN(cancelled.modified) FROM `tabPayment Ledger Entry` cancelled
+				WHERE cancelled.voucher_type = ple.voucher_type
+					AND cancelled.voucher_no = ple.voucher_no
+					AND cancelled.delinked = 1
 			)
 		)
 	)"""
