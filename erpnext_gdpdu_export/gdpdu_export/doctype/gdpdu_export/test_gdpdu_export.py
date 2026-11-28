@@ -60,6 +60,8 @@ PARALLEL_ASSET_COST = 6000
 #: The company's default finance book: five years; the tax book: three years.
 FINANCE_BOOK_DEFAULT = "_Test GDPdU Handelsbilanz"
 FINANCE_BOOK_TAX = "_Test GDPdU Steuerbilanz"
+#: Second cost centre, for a neutral transfer of a receivable between cost centres.
+SECOND_COST_CENTER = "_Test GDPdU Kostenstelle B"
 
 ACCOUNTS = (
 	("0490", "Betriebsausstattung GDPdU", "Asset", "Fixed Asset"),
@@ -571,6 +573,66 @@ class TestGDPdUExport(AppTestCase):
 			remove_voucher("Sales Invoice", invoice)
 			frappe.db.commit()
 
+	def test_journal_entry_in_the_default_book_settles_an_invoice_without_book(self):
+		"""Follow-up: the settled document is looked up within the exported finance books.
+
+		The invoice carries no finance book, the settling journal entry the company's default
+		book. Both belong to the export, so the pair cancels out instead of showing as +119
+		and -119 under two numbers.
+		"""
+		invoice = journal_entry = None
+		try:
+			invoice = create_unpaid_invoice(self.accounts, "Ausgleich im Finanzbuch GDPdU")
+			journal_entry = create_settling_journal_entry(self.accounts, invoice, 119, FINANCE_BOOK_DEFAULT)
+
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, invoice))
+			self.assertIsNone(self._open_amount(files, journal_entry))
+		finally:
+			remove_voucher("Journal Entry", journal_entry)
+			remove_voucher("Sales Invoice", invoice)
+			frappe.db.commit()
+
+	def test_neutral_transfer_stays_settled_after_a_later_cancellation(self):
+		"""Follow-up: the two legs of a transfer are not an original and its mirrored row.
+
+		+100 and -100 on the same receivable account and customer, kept apart by ERPNext
+		through the cost centre. Cancelled after the key date, the later leg must not be
+		taken for the mirrored row of the earlier one, which left +100 open.
+		"""
+		next_year = f"{self.year + 1}-01-01"
+		transfer = None
+		originals: list[str] = []
+		try:
+			transfer = create_neutral_transfer(self.accounts, 100)
+			originals = frappe.get_all(
+				"Payment Ledger Entry", {"voucher_no": transfer}, pluck="name", order_by="creation"
+			)
+			self.assertEqual(len(originals), 2)
+			# The legs are written one after the other; make the gap visible.
+			frappe.db.sql(
+				"UPDATE `tabPayment Ledger Entry` SET creation = creation + INTERVAL 1 SECOND"
+				" WHERE name = %s",
+				originals[-1],
+			)
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, transfer))
+
+			frappe.get_doc("Journal Entry", transfer).cancel()
+			set_cancellation_time(transfer, f"{next_year} 09:00:00", original_rows=originals)
+
+			# Key date before the cancellation: both legs are in the books, they still cancel out.
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, transfer))
+			# Key date after the cancellation: the transfer is gone altogether.
+			files = self.read_package(build_package(COMPANY, self.from_date, next_year))
+			self.assertIsNone(self._open_amount(files, transfer))
+		finally:
+			if originals:
+				set_cancellation_time(transfer, str(now_datetime()), original_rows=originals)
+			remove_voucher("Journal Entry", transfer)
+			frappe.db.commit()
+
 	def _open_amount(self, files: dict[str, bytes], voucher: str) -> str | None:
 		rows = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
 		return rows[voucher]["OffenerBetrag"] if voucher in rows else None
@@ -914,6 +976,24 @@ def _cost_center() -> str:
 	return frappe.db.get_value("Cost Center", {"company": COMPANY, "is_group": 0}, "name")
 
 
+def _second_cost_center() -> str:
+	"""A second cost centre of the company, the other side of a neutral transfer."""
+	name = f"{SECOND_COST_CENTER} - {ABBR}"
+	if not frappe.db.exists("Cost Center", name):
+		frappe.get_doc(
+			{
+				"doctype": "Cost Center",
+				"cost_center_name": SECOND_COST_CENTER,
+				"company": COMPANY,
+				"is_group": 0,
+				"parent_cost_center": frappe.db.get_value(
+					"Cost Center", {"company": COMPANY, "is_group": 1}, "name"
+				),
+			}
+		).insert()
+	return name
+
+
 def _price_list(field: str) -> str:
 	"""Return a usable price list; a bare site may not have one."""
 	existing = frappe.db.get_value("Price List", {field: 1, "enabled": 1}, "name")
@@ -1118,6 +1198,73 @@ def _create_payment(
 	return payment.name
 
 
+def create_settling_journal_entry(
+	accounts: dict[str, str], invoice: str, amount: float, finance_book: str
+) -> str:
+	"""A journal entry in ``finance_book`` that pays ``invoice`` from the bank account."""
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"voucher_type": "Journal Entry",
+			"company": COMPANY,
+			"posting_date": nowdate(),
+			"finance_book": finance_book,
+			"user_remark": f"Ausgleich {invoice} GDPdU",
+			"accounts": [
+				{
+					"account": accounts["1400"],
+					"party_type": "Customer",
+					"party": CUSTOMER,
+					"credit_in_account_currency": amount,
+					"reference_type": "Sales Invoice",
+					"reference_name": invoice,
+					"cost_center": _cost_center(),
+				},
+				{
+					"account": accounts["1200"],
+					"debit_in_account_currency": amount,
+					"cost_center": _cost_center(),
+				},
+			],
+		}
+	)
+	entry.insert()
+	entry.submit()
+	return entry.name
+
+
+def create_neutral_transfer(accounts: dict[str, str], amount: float) -> str:
+	"""A journal entry moving ``amount`` of the customer's receivable between two cost centres."""
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"voucher_type": "Journal Entry",
+			"company": COMPANY,
+			"posting_date": nowdate(),
+			"user_remark": "Umbuchung zwischen Kostenstellen GDPdU",
+			"accounts": [
+				{
+					"account": accounts["1400"],
+					"party_type": "Customer",
+					"party": CUSTOMER,
+					"debit_in_account_currency": amount,
+					"cost_center": _cost_center(),
+				},
+				{
+					"account": accounts["1400"],
+					"party_type": "Customer",
+					"party": CUSTOMER,
+					"credit_in_account_currency": amount,
+					"cost_center": _second_cost_center(),
+				},
+			],
+		}
+	)
+	entry.insert()
+	entry.submit()
+	return entry.name
+
+
 def reconcile(invoice: str, payment: str) -> None:
 	"""Match ``payment`` to ``invoice`` the way the Payment Reconciliation tool does."""
 	pr = frappe.new_doc("Payment Reconciliation")
@@ -1146,11 +1293,17 @@ def remove_voucher(doctype: str, name: str | None) -> None:
 		doc.cancel()
 
 
-def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | None = None) -> None:
+def set_cancellation_time(
+	voucher_no: str,
+	timestamp: str,
+	posting_date: str | None = None,
+	original_rows: list[str] | None = None,
+) -> None:
 	"""Date the mirrored ledger rows of a cancelled voucher, i.e. the moment of cancellation.
 
 	``posting_date`` moves the mirrored rows' posting date as well, which the immutable
-	ledger sets to the cancellation date.
+	ledger sets to the cancellation date. ``original_rows`` names the payment ledger rows
+	that existed before the cancellation; without it the mirrored rows are picked by sign.
 	"""
 	params = {"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no}
 	frappe.db.sql(
@@ -1161,12 +1314,16 @@ def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | N
 	)
 	# The payment ledger keeps the voucher's remark. Receivable rows of an invoice are
 	# positive, of a received payment negative; the mirrored rows carry the opposite sign.
-	voucher_type = frappe.db.get_value("Payment Ledger Entry", {"voucher_no": voucher_no}, "voucher_type")
-	mirrored_sign = ">" if voucher_type == "Payment Entry" else "<"
+	if original_rows:
+		params["original_rows"] = tuple(original_rows)
+		mirrored = "name NOT IN %(original_rows)s"
+	else:
+		voucher_type = frappe.db.get_value("Payment Ledger Entry", {"voucher_no": voucher_no}, "voucher_type")
+		mirrored = "amount > 0" if voucher_type == "Payment Entry" else "amount < 0"
 	frappe.db.sql(
 		f"""UPDATE `tabPayment Ledger Entry` SET creation = %(timestamp)s,
 			posting_date = COALESCE(%(posting_date)s, posting_date)
-		WHERE voucher_no = %(voucher_no)s AND amount {mirrored_sign} 0""",
+		WHERE voucher_no = %(voucher_no)s AND {mirrored}""",
 		params,
 	)
 

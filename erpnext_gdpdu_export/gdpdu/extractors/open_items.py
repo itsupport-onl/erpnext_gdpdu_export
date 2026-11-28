@@ -27,9 +27,11 @@ _ACCOUNT_TYPES = {CUSTOMER: "Receivable", SUPPLIER: "Payable"}
 #: rows ``delinked`` and adds one mirrored row per allocation; a voucher cancelled after the
 #: key date keeps its original rows. ERPNext writes the mirrored ledger rows before it
 #: rewrites the GL remarks, so they carry the voucher's own remark; a mirrored row is told
-#: apart as the later row of its allocation (same settled document, account and party)
-#: with the reversed amount. Rows delinked for other reasons (unreconciliation) have no
-#: mirrored GL rows and stay hidden.
+#: apart as the later row of its allocation with the reversed amount. An allocation is the
+#: full merge key ERPNext keeps ledger rows apart by (settled document, account, party, cost
+#: centre, project and finance book), so the two legs of a neutral transfer between cost
+#: centres or projects are not mistaken for an original and its mirror. Rows delinked for
+#: other reasons (unreconciliation) have no mirrored GL rows and stay hidden.
 _BOOKED = f"""AND (
 		IFNULL(ple.delinked, 0) = 0
 		OR (
@@ -41,6 +43,9 @@ _BOOKED = f"""AND (
 					AND orig.against_voucher_no = ple.against_voucher_no
 					AND orig.account = ple.account
 					AND IFNULL(orig.party, '') = IFNULL(ple.party, '')
+					AND IFNULL(orig.cost_center, '') = IFNULL(ple.cost_center, '')
+					AND IFNULL(orig.project, '') = IFNULL(ple.project, '')
+					AND IFNULL(orig.finance_book, '') = IFNULL(ple.finance_book, '')
 					AND orig.delinked = 1
 					AND orig.amount = -ple.amount
 					AND orig.creation < ple.creation
@@ -49,8 +54,9 @@ _BOOKED = f"""AND (
 	)"""
 
 #: The settled document is part of the stock at the key date: its own ledger row (a
-#: document points to itself) exists for the same party, account and finance book, booked
-#: on or before the key date and not cancelled by then. A payment matched to an invoice
+#: document points to itself) exists for the same party and account within the exported
+#: finance books (the authoritative one and rows without a book, as in the main query),
+#: booked on or before the key date and not cancelled by then. A payment matched to an invoice
 #: that is only booked after the key date (advance payment) stands for itself, as in
 #: ERPNext's receivable and payable reports.
 _TARGET_IN_STOCK = f"""EXISTS (
@@ -61,7 +67,7 @@ _TARGET_IN_STOCK = f"""EXISTS (
 				AND target.against_voucher_no = ple.against_voucher_no
 				AND IFNULL(target.party, '') = IFNULL(ple.party, '')
 				AND target.account = ple.account
-				AND IFNULL(target.finance_book, '') = IFNULL(ple.finance_book, '')
+				AND IFNULL(target.finance_book, '') IN ('', %(finance_book)s)
 				AND target.posting_date <= %(to_date)s
 				AND (
 					IFNULL(target.delinked, 0) = 0

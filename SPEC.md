@@ -303,7 +303,10 @@ Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je
 Beleg und Konto über alle Zeilen mit `posting_date <= bis`, zum Stichtag gebucht
 (Stichtagsprinzip, dort über `delinked` statt `is_cancelled`; die Gegenbuchungen tragen
 im Zahlungs-Hauptbuch den Belegtext und werden je Zuordnung als die spätere Zeile mit
-umgekehrtem Vorzeichen erkannt),
+umgekehrtem Vorzeichen erkannt — eine Zuordnung ist der vollständige
+Zusammenführungsschlüssel von ERPNext: Zielbeleg, Konto, Partei, Kostenstelle, Projekt und
+Finanzbuch, damit die beiden Zeilen einer neutralen Umbuchung zwischen Kostenstellen oder
+Projekten nicht für Original und Gegenbuchung gehalten werden),
 maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
 Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.
@@ -319,8 +322,10 @@ ERPNext-Berichten „Accounts Receivable/Payable“ zu einem Stichtag und wie in
 
 **Beleg** ist `against_voucher_no` (Zahlung/Gutschrift → Rechnung, sonst der Beleg selbst),
 aber nur, wenn die Zielrechnung zum Stichtagsbestand gehört: eigene Zeile derselben
-Partei, desselben Kontos und Finanzbuchs mit `posting_date <= bis`, zum Stichtag nicht
-storniert. Eine Vorauszahlung, die erst später einer nach dem Stichtag gebuchten Rechnung
+Partei und desselben Kontos innerhalb der exportierten Finanzbücher (maßgebliches Buch und
+Zeilen ohne Buch, wie in der Hauptabfrage) mit `posting_date <= bis`, zum Stichtag nicht
+storniert. Eine Rechnung ohne Finanzbuch und ihre ausgleichende Journalbuchung im
+Standardbuch gehören damit zusammen. Eine Vorauszahlung, die erst später einer nach dem Stichtag gebuchten Rechnung
 zugeordnet wurde, steht unter ihrer eigenen Zahlungsnummer und Belegart — wie in den
 ERPNext-Berichten Accounts Receivable/Payable.
 
