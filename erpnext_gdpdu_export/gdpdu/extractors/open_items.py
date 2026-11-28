@@ -1,9 +1,12 @@
 """Open items at the end of the export period (SPEC.md, stage 2).
 
-The balances are computed from the journal instead of the current outstanding
-amount of the documents, so the result really is the state at the key date.
-ERPNext points from a payment or credit note to the original invoice via
-``against_voucher``; that is what the rows are grouped by.
+Source is ERPNext's Payment Ledger Entry, not the GL Entry: when a payment is matched
+to an invoice later (Payment Reconciliation), ERPNext rebuilds only the payment ledger
+and leaves ``against_voucher`` of the GL rows as it was, so the ledger alone knows which
+document a payment settles. Balances are computed from the ledger rows up to the key
+date instead of the current outstanding amount of the documents, so the result is the
+state at the key date; the allocation counts at the payment's posting date, as in
+ERPNext's receivable and payable reports and in zahlungszuordnungen.csv.
 """
 
 from __future__ import annotations
@@ -12,44 +15,56 @@ from collections.abc import Iterator
 
 import frappe
 
-from .base import FINANCE_BOOK_CONDITION, GL_ENTRY_BOOKED_CONDITION, ExtractionContext
+from .base import ExtractionContext, cancelled_after_key_date
 
 CUSTOMER = "Customer"
 SUPPLIER = "Supplier"
 
 _ACCOUNT_TYPES = {CUSTOMER: "Receivable", SUPPLIER: "Payable"}
 
-#: Debit balances are open for customers, credit balances for suppliers.
-_BALANCE = {CUSTOMER: "SUM(gle.debit - gle.credit)", SUPPLIER: "SUM(gle.credit - gle.debit)"}
+#: Rows that were booked at the key date, the payment-ledger twin of
+#: :data:`~.base.GL_ENTRY_BOOKED_CONDITION`: cancellation in the classic ledger flags the
+#: rows ``delinked`` and adds mirrored rows; a voucher cancelled after the key date keeps its
+#: original rows. ERPNext writes the mirrored ledger rows before it rewrites the GL remarks,
+#: so they carry the voucher's own remark and are told apart as the delinked rows written
+#: last. Rows delinked for other reasons (unreconciliation) have no mirrored GL rows and
+#: stay hidden.
+_BOOKED = f"""AND (
+		IFNULL(ple.delinked, 0) = 0
+		OR (
+			{cancelled_after_key_date("ple.voucher_type", "ple.voucher_no")}
+			AND ple.creation < (
+				SELECT MAX(twin.creation) FROM `tabPayment Ledger Entry` twin
+				WHERE twin.voucher_type = ple.voucher_type AND twin.voucher_no = ple.voucher_no
+					AND twin.delinked = 1
+			)
+		)
+	)"""
 
-#: The settled document: a payment or credit note points to the original invoice
-#: via ``against_voucher``, everything else stands for itself.
-_VOUCHER = "COALESCE(NULLIF(gle.against_voucher, ''), gle.voucher_no)"
-_VOUCHER_TYPE = "COALESCE(NULLIF(gle.against_voucher_type, ''), gle.voucher_type)"
-
-# GROUP BY repeats the full expressions on purpose: MariaDB resolves a GROUP BY
-# alias that matches an existing column (voucher_type!) to the column, which
-# would put an invoice and its payment into separate groups.
-_OPEN_ITEMS = """
+#: ``amount`` is signed per account type by ERPNext: debit balances for receivables, credit
+#: balances for payables, so a positive sum is open for customers and suppliers alike.
+#: ``against_voucher_no`` is the settled document: a payment or credit note points to the
+#: invoice, everything else stands for itself.
+_OPEN_ITEMS = f"""
 	SELECT
-		gle.party AS party,
-		{voucher} AS open_voucher,
-		MIN({voucher_type}) AS open_voucher_type,
-		gle.account AS account,
-		MIN(gle.posting_date) AS posting_date,
-		{balance} AS open_amount
-	FROM `tabGL Entry` gle
-	INNER JOIN `tabAccount` acc ON acc.name = gle.account
-	WHERE gle.company = %(company)s
-		AND gle.posting_date <= %(to_date)s
-		{booked}
-		{finance_book}
-		AND gle.party_type = %(party_type)s
-		AND IFNULL(gle.party, '') != ''
-		AND acc.account_type = %(account_type)s
-	GROUP BY gle.party, {voucher}, gle.account
-	HAVING ROUND({balance}, 2) <> 0
-	ORDER BY gle.party, open_voucher
+		ple.party AS party,
+		ple.against_voucher_no AS open_voucher,
+		MIN(ple.against_voucher_type) AS open_voucher_type,
+		ple.account AS account,
+		MIN(ple.posting_date) AS posting_date,
+		SUM(ple.amount) AS open_amount
+	FROM `tabPayment Ledger Entry` ple
+	WHERE ple.company = %(company)s
+		AND ple.docstatus = 1
+		AND ple.posting_date <= %(to_date)s
+		{_BOOKED}
+		AND IFNULL(ple.finance_book, '') IN ('', %(finance_book)s)
+		AND ple.party_type = %(party_type)s
+		AND IFNULL(ple.party, '') != ''
+		AND ple.account_type = %(account_type)s
+	GROUP BY ple.party, ple.against_voucher_no, ple.account
+	HAVING ROUND(SUM(ple.amount), 2) <> 0
+	ORDER BY ple.party, open_voucher
 """
 
 
@@ -58,13 +73,7 @@ def get_open_items(ctx: ExtractionContext, party_type: str) -> list:
 	cache_key = ("open_items", party_type)
 	if cache_key not in ctx.cache:
 		ctx.cache[cache_key] = frappe.db.sql(
-			_OPEN_ITEMS.format(
-				balance=_BALANCE[party_type],
-				voucher=_VOUCHER,
-				voucher_type=_VOUCHER_TYPE,
-				booked=GL_ENTRY_BOOKED_CONDITION,
-				finance_book=FINANCE_BOOK_CONDITION,
-			),
+			_OPEN_ITEMS,
 			{
 				"company": ctx.company,
 				"to_date": ctx.to_date,

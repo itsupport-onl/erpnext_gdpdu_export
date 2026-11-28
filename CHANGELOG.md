@@ -33,6 +33,14 @@
   Hauptbuch von ERPNext v16 bleiben Original und Gegenbuchung aktiv; Rechnungen, Positionen,
   Zahlungen und Zuordnungen eines nach dem Stichtag stornierten Belegs fehlten dort, obwohl
   seine Buchungen im Journal standen. Beide Hauptbuchmodi sind jetzt getestet.
+- Nachprüfung zu Review 5, offene Posten: `opos_debitoren.csv`/`opos_kreditoren.csv` werden
+  aus dem Zahlungs-Hauptbuch (`Payment Ledger Entry`) statt aus `GL Entry` gerechnet. Bei
+  nachträglicher Verrechnung einer Zahlung mit einer Rechnung baut ERPNext nur das
+  Zahlungs-Hauptbuch neu auf; aus dem Journal gerechnet blieben Rechnung und Zahlung als
+  +100/−100 offen stehen, obwohl `zahlungszuordnungen.csv` die Verrechnung schon zeigte. Die
+  Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
+  Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
+  Journal. Beschreibung in SPEC.md, Stufe 2.
 - Nachprüfung zu Review 3: `company_overview` und `create_company_settings` prüfen die
   Datensatzberechtigung an den GDPdU Company Settings, bevor sie einen vorhandenen
   Datensatz zurückgeben; vorher griff die Prüfung nur im direkten Einstellungsendpunkt.

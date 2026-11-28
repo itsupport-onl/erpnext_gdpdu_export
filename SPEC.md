@@ -298,22 +298,31 @@ Prüferfrage „welche Zahlung tilgt welche Rechnung".
 
 ### opos_debitoren.csv / opos_kreditoren.csv
 
-Offene Posten **zum Stichtag „bis"**, aus dem Journal gerechnet (nicht aus dem
-tagesaktuellen Saldo): Summe `debit - credit` je Partei, Beleg und Konto über
-alle GL Entries mit `posting_date <= bis`, zum Stichtag gebucht (Stichtagsprinzip) und
-`party_type = Customer` bzw. `Supplier` auf Konten mit `account_type`
-`Receivable` bzw. `Payable`. Gruppiert wird nach `against_voucher` (ERPNext
-verweist damit von Zahlung/Gutschrift auf die Ursprungsrechnung), ersatzweise
-nach `voucher_no`. Zeilen mit Saldo 0,00 entfallen.
+Offene Posten **zum Stichtag „bis"**, aus dem Zahlungs-Hauptbuch gerechnet (`Payment
+Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je Partei,
+Beleg (`against_voucher_no`) und Konto über alle Zeilen mit `posting_date <= bis`, zum
+Stichtag gebucht (Stichtagsprinzip, dort über `delinked` statt `is_cancelled`),
+maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
+`Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
+Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.
+
+Warum das Zahlungs-Hauptbuch und nicht `GL Entry`: Wird eine Zahlung erst nachträglich
+einer Rechnung zugeordnet (Payment Reconciliation), baut ERPNext nur das Zahlungs-Hauptbuch
+neu auf; `against_voucher` der GL Entries bleibt stehen. Aus dem Journal gerechnet
+erschienen Rechnung und Zahlung dann weiter als +100/−100 offen, obwohl
+`zahlungszuordnungen.csv` die Verrechnung bereits enthält. Die Zuordnung zählt zum
+Buchungsdatum der Zahlung, unabhängig davon, wann verrechnet wurde — wie in den
+ERPNext-Berichten „Accounts Receivable/Payable“ zu einem Stichtag und wie in
+`zahlungszuordnungen.csv`; der Saldo je Partei ist davon unberührt.
 
 | Spalte | Typ | Quelle | Bemerkung |
 |---|---|---|---|
 | Partei | AlphaNumeric, PK, FK→Debitoren/Kreditoren | `party` | |
-| Beleg | AlphaNumeric, PK | `against_voucher`, ersatzweise `voucher_no` | |
+| Beleg | AlphaNumeric, PK | `against_voucher_no` | Zahlung/Gutschrift → Rechnung, sonst der Beleg selbst |
 | Konto | AlphaNumeric, PK, FK→Kontenplan | `account` | |
-| Belegart | AlphaNumeric | `against_voucher_type`, ersatzweise `voucher_type` | |
+| Belegart | AlphaNumeric | `against_voucher_type` | |
 | Belegdatum | Date | frühestes `posting_date` der Gruppe | |
-| OffenerBetrag | Numeric(2) | Debitoren: Σ(Soll−Haben), Kreditoren: Σ(Haben−Soll) | positiv = offen |
+| OffenerBetrag | Numeric(2) | Σ `amount` | positiv = offen |
 | Waehrung | AlphaNumeric | Firmenwährung | |
 | Stichtag | Date | Exportende „bis" | in jeder Zeile, damit der Bezug eindeutig ist |
 

@@ -478,6 +478,39 @@ class TestGDPdUExport(AppTestCase):
 			invoice, {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
 		)
 
+	def test_later_reconciliation_settles_the_open_item(self):
+		"""Follow-up to review 5: a payment matched later leaves no open item.
+
+		ERPNext rebuilds only the payment ledger on reconciliation; computed from the GL rows
+		the invoice and the payment would still show as +119 and -119.
+		"""
+		from erpnext.accounts.doctype.payment_reconciliation.payment_reconciliation import (
+			PaymentReconciliation,  # noqa: F401 - the doctype must exist in this version
+		)
+
+		invoice = create_unpaid_invoice(self.accounts, RECONCILED_INVOICE_REMARK)
+		payment = create_unallocated_payment(self.accounts, 119, RECONCILED_PAYMENT_REFERENCE)
+		try:
+			files = self.read_package(self.build())
+			self.assertEqual(self._open_amount(files, invoice), "119,00")
+			self.assertEqual(self._open_amount(files, payment), "-119,00")
+
+			reconcile(invoice, payment)
+
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, invoice))
+			self.assertIsNone(self._open_amount(files, payment))
+			allocations = [
+				row
+				for row in self.read_csv(files, "zahlungszuordnungen.csv")
+				if row["Zahlungsnummer"] == payment and row["Belegnummer"] == invoice
+			]
+			self.assertEqual([row["ZugeordneterBetrag"] for row in allocations], ["119,00"])
+		finally:
+			remove_voucher("Payment Entry", payment)
+			remove_voucher("Sales Invoice", invoice)
+			frappe.db.commit()
+
 	def _open_amount(self, files: dict[str, bytes], voucher: str) -> str | None:
 		rows = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
 		return rows[voucher]["OffenerBetrag"] if voucher in rows else None
@@ -900,46 +933,117 @@ def create_cancelled_invoice(accounts: dict[str, str], remark: str = CANCELLED_I
 	if existing:
 		return existing
 
-	invoice = frappe.get_doc(
-		{
-			"doctype": "Sales Invoice",
-			"company": COMPANY,
-			"customer": CUSTOMER,
-			"posting_date": nowdate(),
-			"due_date": nowdate(),
-			"currency": "EUR",
-			"conversion_rate": 1,
-			"selling_price_list": _price_list("selling"),
-			"price_list_currency": "EUR",
-			"plc_conversion_rate": 1,
-			"debit_to": accounts["1400"],
-			"remarks": remark,
-			"items": [
-				{
-					"item_code": ITEM,
-					"qty": 1,
-					"uom": _uom(),
-					"rate": 100,
-					"income_account": accounts["8400"],
-					"cost_center": _cost_center(),
-				}
-			],
-			"taxes": [
-				{
-					"charge_type": "On Net Total",
-					"account_head": accounts["1776"],
-					"description": "USt 19 %",
-					"rate": 19,
-					"cost_center": _cost_center(),
-				}
-			],
-		}
-	)
+	invoice = frappe.get_doc(_invoice_values(accounts, remark))
 	invoice.insert()
 	invoice.submit()
 	invoice.reload()
 	invoice.cancel()
 	return invoice.name
+
+
+def _invoice_values(accounts: dict[str, str], remark: str) -> dict:
+	"""Values of a one-line invoice of 100 + 19 % VAT for the test customer."""
+	return {
+		"doctype": "Sales Invoice",
+		"company": COMPANY,
+		"customer": CUSTOMER,
+		"posting_date": nowdate(),
+		"due_date": nowdate(),
+		"currency": "EUR",
+		"conversion_rate": 1,
+		"selling_price_list": _price_list("selling"),
+		"price_list_currency": "EUR",
+		"plc_conversion_rate": 1,
+		"debit_to": accounts["1400"],
+		"remarks": remark,
+		"items": [
+			{
+				"item_code": ITEM,
+				"qty": 1,
+				"uom": _uom(),
+				"rate": 100,
+				"income_account": accounts["8400"],
+				"cost_center": _cost_center(),
+			}
+		],
+		"taxes": [
+			{
+				"charge_type": "On Net Total",
+				"account_head": accounts["1776"],
+				"description": "USt 19 %",
+				"rate": 19,
+				"cost_center": _cost_center(),
+			}
+		],
+	}
+
+
+RECONCILED_INVOICE_REMARK = "Nachträgliche Verrechnung GDPdU"
+RECONCILED_PAYMENT_REFERENCE = "BANK-4711-NACHTRAG"
+
+
+def create_unpaid_invoice(accounts: dict[str, str], remark: str) -> str:
+	"""A submitted invoice of 100 + 19 % without any payment."""
+	existing = frappe.db.get_value(
+		"Sales Invoice", {"company": COMPANY, "remarks": remark, "docstatus": 1}, "name"
+	)
+	if existing:
+		return existing
+	invoice = frappe.get_doc(_invoice_values(accounts, remark))
+	invoice.insert()
+	invoice.submit()
+	return invoice.name
+
+
+def create_unallocated_payment(accounts: dict[str, str], amount: float, reference_no: str) -> str:
+	"""A received payment of the customer that is not matched to any invoice yet."""
+	existing = frappe.db.get_value(
+		"Payment Entry", {"company": COMPANY, "reference_no": reference_no, "docstatus": 1}, "name"
+	)
+	if existing:
+		return existing
+	payment = frappe.get_doc(
+		{
+			"doctype": "Payment Entry",
+			"payment_type": "Receive",
+			"company": COMPANY,
+			"posting_date": nowdate(),
+			"party_type": "Customer",
+			"party": CUSTOMER,
+			"paid_from": accounts["1400"],
+			"paid_to": accounts["1200"],
+			"paid_amount": amount,
+			"received_amount": amount,
+			"reference_no": reference_no,
+			"reference_date": nowdate(),
+		}
+	)
+	payment.insert()
+	payment.submit()
+	return payment.name
+
+
+def reconcile(invoice: str, payment: str) -> None:
+	"""Match ``payment`` to ``invoice`` the way the Payment Reconciliation tool does."""
+	pr = frappe.new_doc("Payment Reconciliation")
+	pr.company = COMPANY
+	pr.party_type = "Customer"
+	pr.party = CUSTOMER
+	pr.receivable_payable_account = frappe.db.get_value("Sales Invoice", invoice, "debit_to")
+	pr.get_unreconciled_entries()
+	invoices = [row.as_dict() for row in pr.invoices if row.invoice_number == invoice]
+	payments = [row.as_dict() for row in pr.payments if row.reference_name == payment]
+	assert invoices and payments, (invoices, payments)
+	pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+	pr.reconcile()
+
+
+def remove_voucher(doctype: str, name: str) -> None:
+	"""Cancel and delete a test voucher so the fixture counts of the other tests hold."""
+	doc = frappe.get_doc(doctype, name)
+	if doc.docstatus == 1:
+		doc.cancel()
+	frappe.delete_doc(doctype, name, force=True)
 
 
 def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | None = None) -> None:
@@ -948,13 +1052,21 @@ def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | N
 	``posting_date`` moves the mirrored rows' posting date as well, which the immutable
 	ledger sets to the cancellation date.
 	"""
-	for table in ("GL Entry", "Payment Ledger Entry"):
-		frappe.db.sql(
-			f"""UPDATE `tab{table}` SET creation = %(timestamp)s,
-				posting_date = COALESCE(%(posting_date)s, posting_date)
-			WHERE voucher_no = %(voucher_no)s AND remarks LIKE 'On cancellation of %%'""",
-			{"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no},
-		)
+	params = {"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no}
+	frappe.db.sql(
+		"""UPDATE `tabGL Entry` SET creation = %(timestamp)s,
+			posting_date = COALESCE(%(posting_date)s, posting_date)
+		WHERE voucher_no = %(voucher_no)s AND remarks LIKE 'On cancellation of %%'""",
+		params,
+	)
+	# The payment ledger keeps the voucher's remark; for a sales invoice the mirrored
+	# rows are the credit rows.
+	frappe.db.sql(
+		"""UPDATE `tabPayment Ledger Entry` SET creation = %(timestamp)s,
+			posting_date = COALESCE(%(posting_date)s, posting_date)
+		WHERE voucher_no = %(voucher_no)s AND amount < 0""",
+		params,
+	)
 
 
 def with_immutable_ledger(enabled: bool) -> None:
