@@ -2,8 +2,10 @@
 
 Frappe 16 maps these to ``/api/v2/method/erpnext_gdpdu_export.api.<function>`` and
 the native MCP server exposes them as tools. All functions return plain data;
-permission checks are the same as in the Desk (DocType permissions of
-*GDPdU Export* and *GDPdU Company Settings*).
+permission checks are the same as in the Desk: DocType permissions of *GDPdU Export*
+and *GDPdU Company Settings* plus the user's record permissions. Lists are read with
+``frappe.get_list`` and every company is checked with ``has_permission``, so a user
+restricted to one company never sees exports, settings or files of another one.
 
 Every function takes the company explicitly: the default company of the settings
 is a form default, never a silent assumption of the API.
@@ -12,6 +14,7 @@ is a form default, never a silent assumption of the API.
 from __future__ import annotations
 
 import frappe
+from frappe.permissions import get_role_permissions
 from frappe.utils import cint, getdate, nowdate
 
 from erpnext_gdpdu_export import __version__
@@ -122,7 +125,8 @@ def list_exports(company: str, limit: int = 20, status: str | None = None) -> li
 	if status:
 		filters["status"] = status
 
-	return frappe.get_all(
+	# get_list applies the user's record permissions, get_all would not.
+	return frappe.get_list(
 		EXPORT_DOCTYPE,
 		filters=filters,
 		fields=OVERVIEW_FIELDS,
@@ -175,7 +179,7 @@ def delete_old_exports(
 			"Unternehmenseinstellungen."
 		)
 
-	finished = frappe.get_all(
+	finished = frappe.get_list(
 		EXPORT_DOCTYPE,
 		filters={"company": company, "status": ("in", FINISHED_STATES)},
 		fields=["name", "status", "finished_at", "modified", "package_name"],
@@ -217,7 +221,7 @@ def company_overview(company: str, limit: int = 10) -> dict:
 	settings = get_company_settings(company)
 	exports = list_exports(company, limit=limit)
 	counts: dict = {}
-	for row in frappe.get_all(EXPORT_DOCTYPE, filters={"company": company}, fields=["status"]):
+	for row in frappe.get_list(EXPORT_DOCTYPE, filters={"company": company}, fields=["status"]):
 		counts[row.status] = counts.get(row.status, 0) + 1
 	latest_completed = next((row for row in exports if row.status == STATUS_COMPLETED), None)
 	dtd = get_dtd_status()
@@ -332,6 +336,8 @@ def fiscal_years_for_company(company: str) -> list[dict]:
 def get_company_settings_status(company: str) -> dict:
 	"""Resolved settings of one company including fallbacks from the Company record."""
 	frappe.has_permission(SETTINGS_DOCTYPE, "read", throw=True)
+	_require_company(company)
+	_check_settings_permission(company, "read")
 	return get_company_settings(company).as_dict()
 
 
@@ -347,7 +353,7 @@ def create_company_settings(company: str) -> dict:
 @frappe.whitelist()
 def get_dtd_status() -> dict:
 	"""Whether the Audicon DTD is available and where it comes from."""
-	frappe.has_permission("GDPdU Export Settings", "read", throw=True)
+	_require_settings_role("read")
 	result = get_dtd()
 	labels = {SOURCE_SETTINGS: "GDPdU Export Settings", SOURCE_BUNDLED: "resources/ im App-Ordner"}
 	return {
@@ -365,6 +371,7 @@ def list_companies() -> list[dict]:
 	frappe.has_permission(EXPORT_DOCTYPE, "read", throw=True)
 	configured = set(frappe.get_all(SETTINGS_DOCTYPE, pluck="company"))
 	default_company = frappe.db.get_single_value("GDPdU Export Settings", "default_company")
+	# Only the companies the user may read; the default company is marked only among them.
 	return [
 		{
 			"company": row.name,
@@ -374,7 +381,7 @@ def list_companies() -> list[dict]:
 			"has_settings": row.name in configured,
 			"is_default": row.name == default_company,
 		}
-		for row in frappe.get_all(
+		for row in frappe.get_list(
 			"Company", fields=["name", "company_name", "abbr", "default_currency"], order_by="name"
 		)
 	]
@@ -389,7 +396,31 @@ def has_app_permission() -> bool:
 
 
 def _require_company(company: str | None) -> None:
+	"""The company must exist and the user must be allowed to read it.
+
+	A user whose record permissions restrict them to company A gets a permission error
+	for company B here, before any export, setting or file of B is looked up.
+	"""
 	if not company:
 		frappe.throw("Bitte geben Sie das Unternehmen an (company).")
 	if not frappe.db.exists("Company", company):
 		frappe.throw(f"Das Unternehmen {company} existiert nicht.")
+	frappe.has_permission("Company", "read", doc=company, throw=True)
+
+
+def _require_settings_role(ptype: str) -> None:
+	"""Role permission on the single GDPdU Export Settings, without user permissions.
+
+	Frappe checks user permissions of a single doctype against its link fields, so a
+	user limited to one company would lose the DTD status as soon as the settings name
+	another default company. The status carries no company data.
+	"""
+	if not get_role_permissions(frappe.get_meta("GDPdU Export Settings")).get(ptype):
+		frappe.throw("Keine Berechtigung für die GDPdU Export Settings.", frappe.PermissionError)
+
+
+def _check_settings_permission(company: str, ptype: str) -> None:
+	"""Record permission on the company's settings record, if there is one."""
+	name = frappe.db.get_value(SETTINGS_DOCTYPE, {"company": company}, "name")
+	if name:
+		frappe.has_permission(SETTINGS_DOCTYPE, ptype, doc=name, throw=True)

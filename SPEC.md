@@ -299,8 +299,24 @@ ausdrücklich neben der Finanzbuchhaltung.
 
 Quelle: `Asset`, Filter `company`, `docstatus = 1`, `purchase_date <= bis` und
 (kein Abgang **oder** Abgang `>= von`) — also alle Anlagen, die im Zeitraum zum
-Bestand gehörten, inklusive der Abgänge. Abschreibungsparameter aus der ersten
-Zeile von `Asset Finance Book`, Konten aus `Asset Category Account` der Company.
+Bestand gehörten, inklusive der Abgänge. Konten aus `Asset Category Account` der
+Company.
+
+**Maßgebliches Finanzbuch.** ERPNext kann eine Anlage in mehreren Finanzbüchern parallel
+abschreiben (etwa Handels- und Steuerbilanz). Der Export mischt die Bücher nicht:
+maßgeblich ist das **Standard-Finanzbuch des Unternehmens** (`Company.default_finance_book`).
+Abschreibungsparameter, `KumulierteAbschreibung` und `BuchwertStichtag` stammen aus der
+Zeile von `Asset Finance Book` mit diesem Finanzbuch; fehlt sie, aus der Zeile ohne
+Finanzbuch, sonst aus der ersten Zeile. Gebuchte Abschreibungen werden nur aus dem
+`Asset Depreciation Schedule` desselben Finanzbuchs summiert. Führt eine Anlage weitere
+Bücher, meldet das Prüfprotokoll `multiple_finance_books`; `abschreibungen.csv` enthält die
+Zeilen aller Bücher (Spalte `Finanzbuch`).
+
+Dieselbe Regel gilt für das Journal, die Geschäftspartner mit Bewegung und die offenen
+Posten: aus `GL Entry` werden die Buchungen des maßgeblichen Finanzbuchs **und** die
+Buchungen ohne Finanzbuch exportiert (`IFNULL(finance_book, '') IN ('', Standard)`), so wie
+ERPNext selbst Bilanz und GuV filtert. Damit passen Journal und Anlagenwerte zusammen;
+Buchungen eines parallelen Finanzbuchs sind kein Teil der Finanzbuchhaltung des Pakets.
 
 | Spalte | Typ | Quelle | Bemerkung |
 |---|---|---|---|
@@ -313,13 +329,14 @@ Zeile von `Asset Finance Book`, Konten aus `Asset Category Account` der Company.
 | Anschaffungskosten | Numeric(2) | `gross_purchase_amount` (v15) bzw. `net_purchase_amount` (v16) | dasselbe Feld, in v16 umbenannt |
 | AnschaffungskostenGesamt | Numeric(2) | `total_asset_cost` | inkl. nachträglicher Anschaffungskosten |
 | Menge | Numeric(3) | `asset_quantity` | |
-| Abschreibungsmethode | AlphaNumeric | `Asset Finance Book.depreciation_method` | |
+| Finanzbuch | AlphaNumeric | maßgebliches Finanzbuch (s. o.) | leer, wenn das Unternehmen keines führt |
+| Abschreibungsmethode | AlphaNumeric | `Asset Finance Book.depreciation_method` | aus dem maßgeblichen Finanzbuch |
 | AnzahlAbschreibungen | Numeric(0) | `total_number_of_depreciations` | |
 | IntervallMonate | Numeric(0) | `frequency_of_depreciation` | 12 = jährlich |
 | Abschreibungsbeginn | Date | `depreciation_start_date` | |
 | Restwert | Numeric(2) | `expected_value_after_useful_life` | |
 | AbschreibungEroeffnung | Numeric(2) | `opening_accumulated_depreciation` | Übernahme aus Altsystem |
-| KumulierteAbschreibung | Numeric(2) | Eröffnung + gebuchte AfA bis Stichtag | nur Zeilen mit Buchungsbeleg |
+| KumulierteAbschreibung | Numeric(2) | Eröffnung + gebuchte AfA bis Stichtag | nur Zeilen mit Buchungsbeleg, nur das maßgebliche Finanzbuch |
 | BuchwertStichtag | Numeric(2) | AnschaffungskostenGesamt − KumulierteAbschreibung | |
 | Status | AlphaNumeric | `status` | |
 | Abgangsdatum | Date | `disposal_date` | |

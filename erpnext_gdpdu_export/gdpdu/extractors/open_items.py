@@ -12,7 +12,7 @@ from collections.abc import Iterator
 
 import frappe
 
-from .base import ExtractionContext
+from .base import FINANCE_BOOK_CONDITION, ExtractionContext
 
 CUSTOMER = "Customer"
 SUPPLIER = "Supplier"
@@ -43,6 +43,7 @@ _OPEN_ITEMS = """
 	WHERE gle.company = %(company)s
 		AND gle.posting_date <= %(to_date)s
 		AND IFNULL(gle.is_cancelled, 0) = 0
+		{finance_book}
 		AND gle.party_type = %(party_type)s
 		AND IFNULL(gle.party, '') != ''
 		AND acc.account_type = %(account_type)s
@@ -61,10 +62,12 @@ def get_open_items(ctx: ExtractionContext, party_type: str) -> list:
 				balance=_BALANCE[party_type],
 				voucher=_VOUCHER,
 				voucher_type=_VOUCHER_TYPE,
+				finance_book=FINANCE_BOOK_CONDITION,
 			),
 			{
 				"company": ctx.company,
 				"to_date": ctx.to_date,
+				"finance_book": ctx.finance_book,
 				"party_type": party_type,
 				"account_type": _ACCOUNT_TYPES[party_type],
 			},

@@ -29,6 +29,7 @@ from erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_company_settings.gdpdu_comp
 	ensure_company_settings,
 )
 from erpnext_gdpdu_export.tests.base import LEGACY_TEST_RUNNER, AppTestCase
+from erpnext_gdpdu_export.tests.test_index_xml import substitute_dtd_reason
 
 #: Frappe v16 reads this name; v15 knows the same switch as ``test_ignore``.
 IGNORE_TEST_RECORD_DEPENDENCIES = ["Company", "Fiscal Year"]
@@ -52,6 +53,13 @@ ASSET_LOCATION = "_Test GDPdU Standort"
 #: Anschaffungskosten, davon aus dem Altsystem uebernommene Abschreibung.
 ASSET_COST = 10000
 ASSET_OPENING_DEPRECIATION = 2000
+
+#: Second asset, depreciated in two finance books in parallel (review 2).
+PARALLEL_ASSET_NAME = "_Test GDPdU Fahrzeug"
+PARALLEL_ASSET_COST = 6000
+#: The company's default finance book: five years; the tax book: three years.
+FINANCE_BOOK_DEFAULT = "_Test GDPdU Handelsbilanz"
+FINANCE_BOOK_TAX = "_Test GDPdU Steuerbilanz"
 
 ACCOUNTS = (
 	("0490", "Betriebsausstattung GDPdU", "Asset", "Fixed Asset"),
@@ -107,10 +115,27 @@ class TestGDPdUExport(AppTestCase):
 		for table in get_tables():
 			self.assertIn(f"<URL>{table.filename}</URL>", index)
 
+	def test_unreadable_dtd_is_reported_in_the_protocol(self):
+		"""Review 4: a DTD that cannot be parsed is a warning, not a silent skip."""
+		from erpnext_gdpdu_export.gdpdu.dtd import DtdResult
+		from erpnext_gdpdu_export.tests.test_index_xml import TRUNCATED_DTD
+
+		broken = DtdResult(content=TRUNCATED_DTD, source="settings")
+		with patch("erpnext_gdpdu_export.gdpdu.package.get_dtd", return_value=broken):
+			result = self.build()
+
+		self.assertTrue(result.protocol.dtd_included)
+		self.assertFalse(result.protocol.validation_performed)
+		codes = [warning.code for warning in result.protocol.warnings]
+		self.assertIn("validation_skipped", codes)
+		self.assertNotIn("invalid_index_xml", codes)
+
 	def test_index_xml_is_valid_against_the_dtd(self):
 		dtd = get_dtd()
 		if not dtd.content:
 			self.skipTest("gdpdu-01-08-2002.dtd is not configured on this site")
+		if reason := substitute_dtd_reason(dtd.content):
+			self.skipTest(reason)
 
 		files = self.read_package(self.build())
 		result = validate_index_xml(files[INDEX_FILE_NAME].decode("utf-8"), dtd.content)
@@ -379,9 +404,10 @@ class TestGDPdUExport(AppTestCase):
 		files = self.read_package(self.build())
 		rows = self.read_csv(files, "anlagegueter.csv")
 
-		self.assertEqual(len(rows), 1)
-		asset = rows[0]
-		self.assertEqual(asset["Bezeichnung"], "_Test GDPdU Maschine")
+		self.assertEqual(len(rows), 2)
+		asset = [row for row in rows if row["Bezeichnung"] == "_Test GDPdU Maschine"][0]
+		# Depreciated without a finance book: the company default does not apply.
+		self.assertEqual(asset["Finanzbuch"], "")
 		self.assertEqual(asset["Anlagenklasse"], ASSET_CATEGORY)
 		self.assertEqual(asset["Anschaffungskosten"], "10000,00")
 		self.assertEqual(asset["AbschreibungEroeffnung"], "2000,00")
@@ -397,14 +423,65 @@ class TestGDPdUExport(AppTestCase):
 		self.assertEqual(asset["Standort"], ASSET_LOCATION)
 		self.assertEqual(asset["Stichtag"], self.to_date.replace("-", ""))
 
+	def test_asset_values_come_from_the_authoritative_finance_book(self):
+		"""Review 2: two finance books, values of the company default only, journal matches."""
+		result = self.build()
+		files = self.read_package(result)
+		asset = [
+			row
+			for row in self.read_csv(files, "anlagegueter.csv")
+			if row["Bezeichnung"] == PARALLEL_ASSET_NAME
+		][0]
+
+		self.assertEqual(asset["Finanzbuch"], FINANCE_BOOK_DEFAULT)
+		self.assertEqual(asset["AnzahlAbschreibungen"], "5")
+		self.assertEqual(asset["AnschaffungskostenGesamt"], "6000,00")
+		# One booked year of the default book (6000 / 5); the tax book (6000 / 3) is ignored.
+		self.assertEqual(asset["KumulierteAbschreibung"], "1200,00")
+		self.assertEqual(asset["BuchwertStichtag"], "4800,00")
+
+		depreciations = [
+			row
+			for row in self.read_csv(files, "abschreibungen.csv")
+			if row["Anlagennummer"] == asset["Anlagennummer"]
+		]
+		by_book = {}
+		for row in depreciations:
+			by_book.setdefault(row["Finanzbuch"], []).append(row)
+		self.assertEqual(set(by_book), {FINANCE_BOOK_DEFAULT, FINANCE_BOOK_TAX})
+		booked = {book: [row for row in rows if row["Gebucht"] == "1"] for book, rows in by_book.items()}
+		self.assertEqual(booked[FINANCE_BOOK_DEFAULT][0]["Betrag"], "1200,00")
+		self.assertEqual(booked[FINANCE_BOOK_TAX][0]["Betrag"], "2000,00")
+
+		vouchers = {row["Belegnummer"] for row in self.read_csv(files, "journal.csv")}
+		self.assertIn(booked[FINANCE_BOOK_DEFAULT][0]["Belegnummer"], vouchers)
+		self.assertNotIn(booked[FINANCE_BOOK_TAX][0]["Belegnummer"], vouchers)
+
+		warnings = {warning.code: warning for warning in result.protocol.warnings}
+		self.assertIn("multiple_finance_books", warnings)
+		self.assertIn(asset["Anlagennummer"], warnings["multiple_finance_books"].samples)
+		self.assertEqual(result.protocol.finance_book, FINANCE_BOOK_DEFAULT)
+		self.assertIn(("Finanzbuch", FINANCE_BOOK_DEFAULT), result.protocol.company_details())
+
+	def test_select_finance_book_prefers_default_then_unbooked_then_first(self):
+		from erpnext_gdpdu_export.gdpdu.extractors.assets import select_finance_book
+
+		rows = [frappe._dict(finance_book="StB", idx=1), frappe._dict(finance_book="HGB", idx=2)]
+		self.assertEqual(select_finance_book(rows, "HGB").finance_book, "HGB")
+		self.assertEqual(select_finance_book(rows, "IFRS").finance_book, "StB")
+		self.assertEqual(select_finance_book(rows, "").finance_book, "StB")
+		rows.append(frappe._dict(finance_book=None, idx=3))
+		self.assertIsNone(select_finance_book(rows, "IFRS").finance_book)
+		self.assertIsNone(select_finance_book([], "HGB"))
+
 	def test_depreciation_lines_of_the_period_are_exported(self):
 		files = self.read_package(self.build())
-		asset = self.read_csv(files, "anlagegueter.csv")[0]["Anlagennummer"]
+		assets = {row["Anlagennummer"] for row in self.read_csv(files, "anlagegueter.csv")}
 		rows = self.read_csv(files, "abschreibungen.csv")
 
 		self.assertTrue(rows)
 		for row in rows:
-			self.assertEqual(row["Anlagennummer"], asset)
+			self.assertIn(row["Anlagennummer"], assets)
 			self.assertIn(row["Gebucht"], ("0", "1"))
 			self.assertEqual(len(row["Datum"]), 8)
 			self.assertTrue(row["Datum"].startswith(str(self.year)))
@@ -538,6 +615,7 @@ def create_fixtures() -> str:
 	create_purchase_invoice(accounts)
 	create_payment(accounts, invoice)
 	create_asset(accounts)
+	create_parallel_asset(accounts)
 	return fiscal_year
 
 
@@ -785,6 +863,84 @@ def create_asset(accounts: dict[str, str]) -> str:
 	asset = frappe.get_doc(values)
 	asset.insert()
 	asset.submit()
+	return asset.name
+
+
+def create_parallel_asset(accounts: dict[str, str]) -> str:
+	"""An asset depreciated in two finance books, with one booked depreciation in each.
+
+	The company's default finance book is the authoritative one; the tax book depreciates
+	faster, so mixing the books would be visible in the book value.
+	"""
+	existing = frappe.db.get_value(
+		"Asset", {"company": COMPANY, "asset_name": PARALLEL_ASSET_NAME, "docstatus": 1}, "name"
+	)
+	if existing:
+		return existing
+
+	for book in (FINANCE_BOOK_DEFAULT, FINANCE_BOOK_TAX):
+		if not frappe.db.exists("Finance Book", book):
+			frappe.get_doc({"doctype": "Finance Book", "finance_book_name": book}).insert()
+	frappe.db.set_value("Company", COMPANY, "default_finance_book", FINANCE_BOOK_DEFAULT)
+	frappe.clear_document_cache("Company", COMPANY)
+
+	_ensure_asset_category(accounts)
+	_ensure_asset_item()
+	_ensure_location()
+
+	year = int(nowdate()[:4])
+	start = f"{year}-01-01"
+	# Starting the schedule at the end of the year books one full year per row; a start
+	# on the purchase date would make ERPNext pro-rate the first row to a single day.
+	first_depreciation = f"{year}-12-31"
+	values = {
+		"doctype": "Asset",
+		"company": COMPANY,
+		"asset_name": PARALLEL_ASSET_NAME,
+		"item_code": ASSET_ITEM,
+		"asset_category": ASSET_CATEGORY,
+		"location": ASSET_LOCATION,
+		"cost_center": _cost_center(),
+		"purchase_date": start,
+		"available_for_use_date": start,
+		"asset_quantity": 1,
+		"calculate_depreciation": 1,
+		"opening_accumulated_depreciation": 0,
+		"opening_number_of_booked_depreciations": 0,
+		asset_extractor.purchase_amount_field(): PARALLEL_ASSET_COST,
+		"finance_books": [
+			{
+				"finance_book": FINANCE_BOOK_DEFAULT,
+				"depreciation_method": "Straight Line",
+				"total_number_of_depreciations": 5,
+				"frequency_of_depreciation": 12,
+				"depreciation_start_date": first_depreciation,
+				"expected_value_after_useful_life": 0,
+			},
+			{
+				"finance_book": FINANCE_BOOK_TAX,
+				"depreciation_method": "Straight Line",
+				"total_number_of_depreciations": 3,
+				"frequency_of_depreciation": 12,
+				"depreciation_start_date": first_depreciation,
+				"expected_value_after_useful_life": 0,
+			},
+		],
+	}
+	values.update(_existing_asset_flag())
+
+	asset = frappe.get_doc(values)
+	asset.insert()
+	asset.submit()
+
+	# Book the first depreciation of each finance book; ERPNext posts one journal entry
+	# per schedule row that is due, carrying the schedule's finance book.
+	from erpnext.assets.doctype.asset.depreciation import make_depreciation_entry
+
+	for schedule in frappe.get_all(
+		"Asset Depreciation Schedule", filters={"asset": asset.name, "docstatus": 1}, pluck="name"
+	):
+		make_depreciation_entry(schedule, date=first_depreciation)
 	return asset.name
 
 

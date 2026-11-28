@@ -1,7 +1,8 @@
 """journal.csv — the complete posting journal of the period (SPEC.md).
 
-Source: GL Entry of the company, ``is_cancelled = 0``, ordered by posting date,
-creation and name. Rows are fetched in chunks via keyset pagination so a journal
+Source: GL Entry of the company, ``is_cancelled = 0``, restricted to the company's
+authoritative finance book plus entries without a finance book (SPEC.md), ordered by
+posting date, creation and name. Rows are fetched in chunks via keyset pagination so a journal
 with hundreds of thousands of entries never loads into memory at once.
 """
 
@@ -12,7 +13,7 @@ from collections.abc import Iterator
 import frappe
 
 from ..formats import clean_text
-from .base import ExtractionContext
+from .base import FINANCE_BOOK_CONDITION, ExtractionContext
 
 TABLE_KEY = "journal"
 
@@ -25,6 +26,7 @@ _SELECT = """
 	WHERE gle.company = %(company)s
 		AND gle.posting_date BETWEEN %(from_date)s AND %(to_date)s
 		AND IFNULL(gle.is_cancelled, 0) = 0
+		{finance_book}
 		{cursor}
 	ORDER BY gle.posting_date, gle.creation, gle.name
 	LIMIT %(limit)s
@@ -59,6 +61,7 @@ def _fetch(ctx: ExtractionContext, cursor: tuple | None) -> list:
 		"company": ctx.company,
 		"from_date": ctx.from_date,
 		"to_date": ctx.to_date,
+		"finance_book": ctx.finance_book,
 		"limit": ctx.chunk_size,
 	}
 	condition = ""
@@ -72,7 +75,9 @@ def _fetch(ctx: ExtractionContext, cursor: tuple | None) -> list:
 			}
 		)
 
-	return frappe.db.sql(_SELECT.format(cursor=condition), params, as_dict=True)
+	return frappe.db.sql(
+		_SELECT.format(finance_book=FINANCE_BOOK_CONDITION, cursor=condition), params, as_dict=True
+	)
 
 
 def _to_row(ctx: ExtractionContext, entry) -> dict:

@@ -22,13 +22,8 @@ _ASSETS = """
 		asset.purchase_date, asset.available_for_use_date, asset.{purchase_amount} AS purchase_amount,
 		asset.total_asset_cost, asset.asset_quantity, asset.opening_accumulated_depreciation,
 		asset.status, asset.disposal_date, asset.cost_center, asset.location,
-		asset.creation, asset.owner,
-		book.depreciation_method, book.total_number_of_depreciations,
-		book.frequency_of_depreciation, book.depreciation_start_date,
-		book.expected_value_after_useful_life
+		asset.creation, asset.owner
 	FROM `tabAsset` asset
-	LEFT JOIN `tabAsset Finance Book` book
-		ON book.parent = asset.name AND book.parenttype = 'Asset' AND book.idx = 1
 	WHERE asset.company = %(company)s
 		AND asset.docstatus = 1
 		AND asset.purchase_date <= %(to_date)s
@@ -36,15 +31,33 @@ _ASSETS = """
 	ORDER BY asset.name
 """
 
+#: Depreciation parameters per asset and finance book, in table order.
+_FINANCE_BOOKS = """
+	SELECT
+		book.parent AS asset, IFNULL(book.finance_book, '') AS finance_book, book.idx,
+		book.depreciation_method, book.total_number_of_depreciations,
+		book.frequency_of_depreciation, book.depreciation_start_date,
+		book.expected_value_after_useful_life
+	FROM `tabAsset Finance Book` book
+	INNER JOIN `tabAsset` asset ON asset.name = book.parent
+	WHERE book.parenttype = 'Asset'
+		AND asset.company = %(company)s
+		AND asset.docstatus = 1
+	ORDER BY book.parent, book.idx
+"""
+
+#: Booked depreciation up to the key date, per asset and finance book.
 _BOOKED_DEPRECIATION = """
-	SELECT schedule.asset AS asset, SUM(line.depreciation_amount) AS booked
+	SELECT
+		schedule.asset AS asset, IFNULL(schedule.finance_book, '') AS finance_book,
+		SUM(line.depreciation_amount) AS booked
 	FROM `tabDepreciation Schedule` line
 	INNER JOIN `tabAsset Depreciation Schedule` schedule ON schedule.name = line.parent
 	WHERE schedule.company = %(company)s
 		AND schedule.docstatus = 1
 		AND line.schedule_date <= %(to_date)s
 		AND IFNULL(line.journal_entry, '') != ''
-	GROUP BY schedule.asset
+	GROUP BY schedule.asset, IFNULL(schedule.finance_book, '')
 """
 
 _DEPRECIATIONS = """
@@ -71,13 +84,39 @@ _CATEGORY_ACCOUNTS = """
 
 
 def iter_assets(ctx: ExtractionContext) -> Iterator[dict]:
+	"""One row per asset, valued in the company's authoritative finance book.
+
+	Depreciation parameters, booked depreciation and book value come from the same
+	finance book (:func:`select_finance_book`), never mixed across books: with parallel
+	depreciation in two books the sum over all books would understate the book value.
+	"""
 	accounts = _category_accounts(ctx)
+	books = _finance_books(ctx)
 	booked = _booked_depreciation(ctx)
 	query = _ASSETS.format(purchase_amount=purchase_amount_field())
 
 	for asset in iter_chunks(query, _params(ctx), ctx.chunk_size):
 		category = accounts.get(asset.asset_category, {})
-		accumulated = (asset.opening_accumulated_depreciation or 0) + booked.get(asset.name, 0)
+		rows = books.get(asset.name, [])
+		book = select_finance_book(rows, ctx.finance_book)
+		finance_book = book.finance_book if book else ""
+		if len(rows) > 1:
+			ctx.protocol.add_warning(
+				code="multiple_finance_books",
+				message=(
+					"Mindestens eine Anlage führt mehrere Finanzbücher; anlagegueter.csv zeigt die Werte "
+					f"des maßgeblichen Finanzbuchs „{finance_book or '(ohne Finanzbuch)'}“."
+				),
+				hint=(
+					"Maßgeblich ist das Standard-Finanzbuch des Unternehmens. Die Abschreibungen aller "
+					"Finanzbücher stehen in abschreibungen.csv, Spalte Finanzbuch."
+				),
+				sample=asset.name,
+			)
+
+		accumulated = (asset.opening_accumulated_depreciation or 0) + booked.get(
+			(asset.name, finance_book), 0
+		)
 		# Additional acquisition costs are part of the book value; on assets
 		# without them ERPNext leaves total_asset_cost empty.
 		cost = asset.total_asset_cost or asset.purchase_amount or 0
@@ -92,11 +131,12 @@ def iter_assets(ctx: ExtractionContext) -> Iterator[dict]:
 			"Anschaffungskosten": asset.purchase_amount,
 			"AnschaffungskostenGesamt": cost,
 			"Menge": asset.asset_quantity,
-			"Abschreibungsmethode": asset.depreciation_method,
-			"AnzahlAbschreibungen": asset.total_number_of_depreciations,
-			"IntervallMonate": asset.frequency_of_depreciation,
-			"Abschreibungsbeginn": asset.depreciation_start_date,
-			"Restwert": asset.expected_value_after_useful_life,
+			"Finanzbuch": finance_book,
+			"Abschreibungsmethode": book.depreciation_method if book else None,
+			"AnzahlAbschreibungen": book.total_number_of_depreciations if book else None,
+			"IntervallMonate": book.frequency_of_depreciation if book else None,
+			"Abschreibungsbeginn": book.depreciation_start_date if book else None,
+			"Restwert": book.expected_value_after_useful_life if book else None,
 			"AbschreibungEroeffnung": asset.opening_accumulated_depreciation,
 			"KumulierteAbschreibung": accumulated,
 			"BuchwertStichtag": cost - accumulated,
@@ -112,6 +152,21 @@ def iter_assets(ctx: ExtractionContext) -> Iterator[dict]:
 			"ErfasstUm": asset.creation,
 			"ErfasstVon": asset.owner,
 		}
+
+
+def select_finance_book(rows: list, default_finance_book: str):
+	"""Pick the asset's finance book row that is authoritative for the export.
+
+	The company's default finance book wins. Without a match the row without a finance
+	book is used, and if there is none the first row of the asset.
+	"""
+	if not rows:
+		return None
+	for wanted in (default_finance_book or "", ""):
+		for row in rows:
+			if (row.finance_book or "") == wanted:
+				return row
+	return rows[0]
 
 
 def iter_depreciations(ctx: ExtractionContext) -> Iterator[dict]:
@@ -143,13 +198,20 @@ def _category_accounts(ctx: ExtractionContext) -> dict[str, dict]:
 	return {row.asset_category: row for row in rows}
 
 
-def _booked_depreciation(ctx: ExtractionContext) -> dict[str, float]:
+def _finance_books(ctx: ExtractionContext) -> dict[str, list]:
+	books: dict[str, list] = {}
+	for row in frappe.db.sql(_FINANCE_BOOKS, {"company": ctx.company}, as_dict=True):
+		books.setdefault(row.asset, []).append(row)
+	return books
+
+
+def _booked_depreciation(ctx: ExtractionContext) -> dict[tuple[str, str], float]:
 	rows = frappe.db.sql(
 		_BOOKED_DEPRECIATION,
 		{"company": ctx.company, "to_date": ctx.to_date},
 		as_dict=True,
 	)
-	return {row.asset: row.booked or 0 for row in rows}
+	return {(row.asset, row.finance_book or ""): row.booked or 0 for row in rows}
 
 
 def _params(ctx: ExtractionContext) -> dict:

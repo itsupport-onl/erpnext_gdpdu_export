@@ -95,6 +95,37 @@ def _get_dtd_from_settings() -> bytes | None:
 		return None
 
 
+#: Root element the description standard declares; an upload without it is not the DTD.
+ROOT_ELEMENT = "DataSet"
+
+
+def check_dtd(dtd_content: bytes | None) -> str:
+	"""Return why ``dtd_content`` is not a usable DTD, or ``""`` when it parses and declares DataSet.
+
+	Without lxml the content cannot be checked and ``""`` is returned, so the caller
+	can fall back to a weaker check; a truncated or damaged DTD that still carries the
+	DataSet marker is rejected here.
+	"""
+	if not dtd_content:
+		return f"Die Datei {DTD_FILE_NAME} liegt nicht vor."
+
+	try:
+		from io import BytesIO
+
+		from lxml import etree
+	except ImportError:
+		return ""
+
+	try:
+		dtd = etree.DTD(BytesIO(dtd_content))
+	except Exception as exc:
+		return f"Die DTD konnte nicht gelesen werden: {exc}"
+
+	if not any(element.name == ROOT_ELEMENT for element in dtd.iterelements()):
+		return f"Die DTD deklariert kein Element {ROOT_ELEMENT}; das ist nicht die {DTD_FILE_NAME}."
+	return ""
+
+
 def validate_index_xml(xml_text: str, dtd_content: bytes | None) -> ValidationResult:
 	"""Validate ``xml_text`` against the DTD; never raises."""
 	if not dtd_content:
@@ -113,6 +144,9 @@ def validate_index_xml(xml_text: str, dtd_content: bytes | None) -> ValidationRe
 		dtd = etree.DTD(BytesIO(dtd_content))
 	except Exception as exc:
 		return ValidationResult(skipped_reason=f"Die DTD konnte nicht gelesen werden: {exc}")
+
+	if not (xml_text or "").strip():
+		return ValidationResult(performed=True, valid=False, errors=["Die index.xml ist leer."])
 
 	# no_network/load_dtd: never resolve the external DOCTYPE reference.
 	parser = etree.XMLParser(load_dtd=False, no_network=True, resolve_entities=False)

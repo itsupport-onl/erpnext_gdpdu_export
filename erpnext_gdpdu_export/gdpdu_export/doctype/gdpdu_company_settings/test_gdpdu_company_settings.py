@@ -111,14 +111,22 @@ class TestGDPdUCompanySettings(AppTestCase):
 			files = self.read_package(self.build(company))
 			rows = self.read_csv(files, "journal.csv")
 
-			expected = frappe.get_all(
-				"GL Entry",
-				filters={
+			# The journal holds the company's own entries of its authoritative finance book
+			# plus the entries without a finance book (SPEC.md, Maßgebliches Finanzbuch).
+			finance_book = frappe.db.get_value("Company", company, "default_finance_book") or ""
+			expected = frappe.db.sql_list(
+				"""
+				SELECT name FROM `tabGL Entry`
+				WHERE company = %(company)s AND is_cancelled = 0
+					AND posting_date BETWEEN %(from_date)s AND %(to_date)s
+					AND IFNULL(finance_book, '') IN ('', %(finance_book)s)
+				""",
+				{
 					"company": company,
-					"is_cancelled": 0,
-					"posting_date": ("between", [self.from_date, self.to_date]),
+					"from_date": self.from_date,
+					"to_date": self.to_date,
+					"finance_book": finance_book,
 				},
-				pluck="name",
 			)
 			self.assertTrue(rows, company)
 			self.assertEqual(sorted(row["JournalID"] for row in rows), sorted(expected))

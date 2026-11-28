@@ -63,6 +63,7 @@ def build_package(
 		to_date=str(to_date),
 		currency=protocol.currency,
 		protocol=protocol,
+		finance_book=protocol.finance_book,
 	)
 
 	tables = get_tables()
@@ -117,6 +118,8 @@ def _new_protocol(company: str, from_date, to_date) -> Protocol:
 		chart_of_accounts=settings.chart_of_accounts,
 		consultant_number=settings.consultant_number,
 		client_number=settings.client_number,
+		# The authoritative finance book: journal, open items and asset values follow it.
+		finance_book=company_doc.get("default_finance_book") or "",
 		from_date=from_date,
 		to_date=to_date,
 		currency=company_doc.default_currency or "",
@@ -217,6 +220,20 @@ def _add_dtd(folder: Path, index_xml: str, protocol: Protocol) -> None:
 	protocol.validation_performed = validation.performed
 	protocol.validation_valid = validation.valid
 	protocol.validation_message = validation.skipped_reason or "; ".join(validation.errors[:3])
+
+	if result.content and not validation.performed:
+		protocol.add_warning(
+			code="validation_skipped",
+			message=(
+				"Die Beschreibungsdatei index.xml konnte nicht gegen die DTD geprüft werden: "
+				f"{validation.skipped_reason}"
+			),
+			hint=(
+				"Prüfen Sie die in den GDPdU Export Settings hinterlegte DTD (unveränderte "
+				"Original-DTD) und ob die Bibliothek lxml installiert ist. Ohne diese Prüfung "
+				"ist die Struktur des Pakets nicht bestätigt."
+			),
+		)
 
 	if validation.performed and not validation.valid:
 		protocol.add_warning(

@@ -22,6 +22,7 @@ frappe.ui.form.on("GDPdU Export", {
 	},
 
 	refresh(frm) {
+		freeze_parameters(frm);
 		render_scope(frm);
 		render_protocol(frm);
 		render_intro(frm);
@@ -47,6 +48,17 @@ frappe.ui.form.on("GDPdU Export", {
 });
 
 // ----------------------------------------------------------------- defaults
+
+function freeze_parameters(frm) {
+	// Company and period of a started export belong to its package and protocol; the
+	// server refuses changes, the form shows the fields read-only.
+	if (frm.is_new() || frm.doc.status === STATUS_DRAFT) {
+		return;
+	}
+	["company", "period_type", "fiscal_year", "from_date", "to_date"].forEach((fieldname) =>
+		frm.set_df_property(fieldname, "read_only", 1)
+	);
+}
 
 function set_default_company(frm) {
 	// The Settings company wins, otherwise the user's default company.

@@ -559,6 +559,14 @@ ASSETS = Table(
 			"Anschaffungskosten einschliesslich nachtraeglicher Anschaffungskosten.",
 		),
 		Column(name="Menge", type=NUMERIC, accuracy=3, description="Anzahl der Einheiten."),
+		Column(
+			name="Finanzbuch",
+			description=(
+				"Massgebliches Finanzbuch (Standard-Finanzbuch des Unternehmens), aus dem "
+				"Abschreibungsparameter, kumulierte Abschreibung und Buchwert stammen; leer, wenn "
+				"das Unternehmen kein Finanzbuch fuehrt."
+			),
+		),
 		Column(name="Abschreibungsmethode", description="Methode der planmaessigen Abschreibung."),
 		Column(
 			name="AnzahlAbschreibungen",

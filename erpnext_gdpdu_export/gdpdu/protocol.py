@@ -75,6 +75,8 @@ class Protocol:
 	chart_of_accounts: str = ""
 	consultant_number: str = ""
 	client_number: str = ""
+	#: Authoritative finance book of the export (``Company.default_finance_book``), if any.
+	finance_book: str = ""
 	from_date: datetime.date | str = ""
 	to_date: datetime.date | str = ""
 	currency: str = ""
@@ -150,6 +152,7 @@ class Protocol:
 			("Kontenrahmen", self.chart_of_accounts),
 			("Beraternummer", self.consultant_number),
 			("Mandantennummer", self.client_number),
+			("Finanzbuch", self.finance_book),
 		]
 		return [(label, value) for label, value in rows if value]
 
@@ -164,6 +167,7 @@ class Protocol:
 			"chart_of_accounts": self.chart_of_accounts,
 			"consultant_number": self.consultant_number,
 			"client_number": self.client_number,
+			"finance_book": self.finance_book,
 			"from_date": format_date(self.from_date),
 			"to_date": format_date(self.to_date),
 			"currency": self.currency,

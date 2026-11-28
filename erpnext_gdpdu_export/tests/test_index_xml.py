@@ -12,7 +12,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from erpnext_gdpdu_export.gdpdu import schema
-from erpnext_gdpdu_export.gdpdu.dtd import get_bundled_dtd, validate_index_xml
+from erpnext_gdpdu_export.gdpdu.dtd import check_dtd, get_bundled_dtd, validate_index_xml
 from erpnext_gdpdu_export.gdpdu.index_xml import build_index_xml, escape
 
 FROM_DATE = datetime.date(2024, 1, 1)
@@ -187,3 +187,63 @@ class TestDtdValidation(unittest.TestCase):
 		result = validate_index_xml(build_sample(), None)
 		self.assertFalse(result.performed)
 		self.assertTrue(result.skipped_reason)
+
+
+#: Carries the DataSet marker but ends in the middle of a declaration.
+#: Elements the Audicon DTD declares; a substitute DTD for demos usually lacks them.
+AUDICON_ELEMENTS = ("DataSet", "Media", "Table", "VariableLength", "URL", "Description")
+
+
+def substitute_dtd_reason(dtd_content: str | bytes) -> str:
+	"""Why a validity test against ``dtd_content`` would be meaningless, or ""."""
+	if isinstance(dtd_content, bytes):
+		dtd_content = dtd_content.decode("utf-8", errors="replace")
+	missing = [name for name in AUDICON_ELEMENTS if f"<!ELEMENT {name}" not in dtd_content]
+	if not missing:
+		return ""
+	return (
+		"Die hinterlegte DTD ist nicht die Audicon-DTD gdpdu-01-08-2002.dtd (es fehlen die Elemente "
+		f"{', '.join(missing)}); die Strukturprüfung ist damit nicht aussagekräftig."
+	)
+
+
+TRUNCATED_DTD = b"<!ELEMENT DataSet (Version?, DataSupplier?, Media+)>\n<!ELEMENT Media (Name, Tab"
+
+#: Parses, but is not the description standard.
+FOREIGN_DTD = b"<!ELEMENT Rechnung (Position+)>\n<!ELEMENT Position (#PCDATA)>"
+
+#: Enough of the standard to parse the sample's root; used where only "performed" matters.
+MINIMAL_DTD = b"<!ELEMENT DataSet ANY>"
+
+
+class TestDtdChecks(unittest.TestCase):
+	"""An unreadable DTD must never count as a successful check."""
+
+	def setUp(self):
+		try:
+			import lxml  # noqa: F401
+		except ImportError:
+			self.skipTest("lxml not installed")
+
+	def test_truncated_dtd_is_rejected(self):
+		problem = check_dtd(TRUNCATED_DTD)
+		self.assertIn("konnte nicht gelesen werden", problem)
+
+	def test_dtd_without_dataset_is_rejected(self):
+		self.assertIn("DataSet", check_dtd(FOREIGN_DTD))
+
+	def test_minimal_dtd_passes_the_check(self):
+		self.assertEqual(check_dtd(MINIMAL_DTD), "")
+
+	def test_truncated_dtd_skips_validation_instead_of_passing(self):
+		result = validate_index_xml(build_sample(), TRUNCATED_DTD)
+		self.assertFalse(result.performed)
+		self.assertFalse(result.valid)
+		self.assertIn("konnte nicht gelesen werden", result.skipped_reason)
+
+	def test_empty_index_xml_is_invalid(self):
+		for text in ("", "   \n"):
+			result = validate_index_xml(text, MINIMAL_DTD)
+			self.assertTrue(result.performed)
+			self.assertFalse(result.valid)
+			self.assertIn("leer", result.errors[0])

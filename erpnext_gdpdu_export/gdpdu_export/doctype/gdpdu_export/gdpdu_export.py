@@ -41,6 +41,11 @@ REALTIME_EVENT = "gdpdu_export_update"
 
 JOB_TIMEOUT = 4 * 60 * 60
 
+#: Company and period define what a package contains. Once an export has been started
+#: they are frozen, so document, protocol and attached package always describe the same
+#: run; other parameters need a new export.
+PARAMETER_FIELDS = ("company", "period_type", "fiscal_year", "from_date", "to_date")
+
 EXPORT_FIELDS = (
 	"name",
 	"company",
@@ -69,8 +74,32 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 		self.apply_fiscal_year()
 		self.validate_fiscal_year_company()
 		self.validate_period()
+		self.validate_parameters_frozen()
 		if not self.status:
 			self.status = STATUS_DRAFT
+
+	def validate_parameters_frozen(self):
+		"""Company and period of a started export stay as they were at the start.
+
+		The package, the protocol and the permission check refer to these values; changing
+		them afterwards would show company B while the download still holds company A.
+		"""
+		before = self.get_doc_before_save() if not self.is_new() else None
+		if not before or (before.get("status") or STATUS_DRAFT) == STATUS_DRAFT:
+			return
+
+		changed = [
+			self.meta.get_label(fieldname)
+			for fieldname in PARAMETER_FIELDS
+			if _as_text(self.get(fieldname)) != _as_text(before.get(fieldname))
+		]
+		if changed:
+			frappe.throw(
+				"Unternehmen und Zeitraum eines gestarteten Exports können nicht mehr geändert "
+				f"werden (geändert: {', '.join(changed)}). Legen Sie für andere Parameter einen "
+				"neuen Export an, zum Beispiel über „Duplizieren“.",
+				title="Export bereits gestartet",
+			)
 
 	def apply_fiscal_year(self):
 		"""Fill the period from the selected fiscal year: one choice instead of two dates."""
@@ -136,6 +165,7 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 			job_name=job_name,
 			enqueue_after_commit=True,
 			export_name=self.name,
+			**self.parameter_snapshot(),
 		)
 		return {"name": self.name, "company": self.company, "status": self.status, "job_name": job_name}
 
@@ -183,18 +213,24 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 
 	@frappe.whitelist()
 	def verify_package(self) -> dict:
-		"""Re-check the attached ZIP: declared files present, index.xml valid against the DTD."""
+		"""Re-check the attached ZIP: completeness and structure, reported separately.
+
+		``complete``: every declared file is present and index.xml is not empty.
+		``validation_valid``: index.xml was validated against the DTD and passed.
+		``ok`` requires both; a DTD that cannot be read, a missing validation library or an
+		empty index.xml never yield an unrestricted success.
+		"""
 		self.check_permission("read")
 
 		if not self.export_file:
 			return {
 				"ok": False,
 				"checked": False,
+				"complete": False,
 				"message": "Es ist kein Export-Paket hinterlegt. Bitte erstellen Sie den Export zuerst.",
 			}
 
 		content = read_attachment_bytes(frappe.get_doc("File", {"file_url": self.export_file}))
-		problems: list[str] = []
 
 		try:
 			with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -202,39 +238,64 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 				index_xml = archive.read(INDEX_FILE_NAME).decode("utf-8") if INDEX_FILE_NAME in names else ""
 				dtd_content = archive.read(DTD_FILE_NAME) if DTD_FILE_NAME in names else None
 		except zipfile.BadZipFile:
-			return {"ok": False, "checked": True, "message": "Die Datei ist kein lesbares ZIP-Archiv."}
+			return {
+				"ok": False,
+				"checked": True,
+				"complete": False,
+				"message": "Die Datei ist kein lesbares ZIP-Archiv.",
+			}
 
+		completeness: list[str] = []
 		expected = [INDEX_FILE_NAME, PROTOCOL_FILE_NAME, README_FILE_NAME] + [
 			table.filename for table in get_tables()
 		]
 		missing = [name for name in expected if name not in names]
 		if missing:
-			problems.append(f"Fehlende Dateien im Paket: {', '.join(missing)}")
-
+			completeness.append(f"Fehlende Dateien im Paket: {', '.join(missing)}")
+		if INDEX_FILE_NAME in names and not index_xml.strip():
+			completeness.append(f"Die Datei {INDEX_FILE_NAME} ist leer.")
 		if DTD_FILE_NAME not in names:
-			problems.append(f"Die Datei {DTD_FILE_NAME} fehlt im Paket.")
+			completeness.append(f"Die Datei {DTD_FILE_NAME} fehlt im Paket.")
 
-		validation = validate_index_xml(index_xml, dtd_content or get_dtd().content) if index_xml else None
-		if validation and validation.performed and not validation.valid:
-			problems.append("Die index.xml entspricht nicht der DTD: " + "; ".join(validation.errors[:3]))
+		structure: list[str] = []
+		validation = validate_index_xml(index_xml, dtd_content or get_dtd().content)
+		if not validation.performed:
+			structure.append(
+				"Die Strukturprüfung der index.xml konnte nicht ausgeführt werden: "
+				f"{validation.skipped_reason}"
+			)
+		elif not validation.valid:
+			structure.append("Die index.xml entspricht nicht der DTD: " + "; ".join(validation.errors[:3]))
 
+		problems = completeness + structure
 		return {
 			"ok": not problems,
 			"checked": True,
+			"complete": not completeness,
 			"file_name": self.package_name,
 			"files_in_package": sorted(names),
 			"missing_files": missing,
 			"dtd_included": DTD_FILE_NAME in names,
-			"validation_performed": bool(validation and validation.performed),
-			"validation_valid": bool(validation and validation.valid),
-			"validation_message": (
-				validation.skipped_reason or "; ".join(validation.errors[:3]) if validation else ""
-			),
+			"validation_performed": validation.performed,
+			"validation_valid": validation.performed and validation.valid,
+			"validation_message": validation.skipped_reason or "; ".join(validation.errors[:3]),
 			"problems": problems,
-			"message": "Das Paket ist vollständig." if not problems else " ".join(problems),
+			"message": (
+				"Das Paket ist vollständig und die index.xml entspricht der DTD."
+				if not problems
+				else " ".join(problems)
+			),
 		}
 
 	# ------------------------------------------------------------------ helpers
+
+	def parameter_snapshot(self) -> dict:
+		"""The parameters the job is queued with, as plain strings."""
+		return {
+			"company": self.company,
+			"from_date": _as_text(self.from_date),
+			"to_date": _as_text(self.to_date),
+		}
 
 	def protocol_summary(self) -> dict:
 		"""The protocol of the last run as data (empty before the first run)."""
@@ -255,13 +316,26 @@ def get_export_scope() -> list[dict]:
 	]
 
 
-def run_export(export_name: str) -> None:
-	"""Background job: build the package and attach it to the document."""
+def run_export(
+	export_name: str,
+	company: str | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+) -> None:
+	"""Background job: build the package and attach it to the document.
+
+	``company``, ``from_date`` and ``to_date`` are the parameters the job was queued
+	with. The run is refused when the document no longer matches them, so a change
+	between queueing and execution can never produce a package the document does not
+	describe.
+	"""
 	doc = frappe.get_doc("GDPdU Export", export_name)
 	doc.db_set({"status": STATUS_RUNNING, "started_at": now_datetime()})
 	frappe.db.commit()
 
 	try:
+		queued = {"company": company, "from_date": from_date, "to_date": to_date}
+		_check_parameters_unchanged(doc, queued)
 		result = build_package(
 			doc.company,
 			doc.from_date,
@@ -310,6 +384,32 @@ def run_export(export_name: str) -> None:
 			docname=export_name,
 			after_commit=True,
 		)
+
+
+def _check_parameters_unchanged(doc: Document, queued: dict) -> None:
+	"""Refuse the run when company or period differ from the values queued with the job."""
+	if all(value is None for value in queued.values()):
+		return
+
+	current = doc.parameter_snapshot()
+	differing = [
+		key for key, value in queued.items() if value is not None and current[key] != _as_text(value)
+	]
+	if differing:
+		frappe.throw(
+			"Unternehmen oder Zeitraum wurden nach dem Einreihen geändert "
+			f"({', '.join(differing)}). Der Lauf wurde abgebrochen; bitte legen Sie einen neuen "
+			"Export an."
+		)
+
+
+def _as_text(value) -> str:
+	"""Dates arrive as date objects or ISO strings depending on the caller; compare as text."""
+	if value in (None, ""):
+		return ""
+	if hasattr(value, "year"):
+		return str(getdate(value))
+	return str(value)
 
 
 def _progress_reporter(doc: Document):

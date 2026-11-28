@@ -16,6 +16,11 @@ from ..protocol import Protocol
 DEFAULT_CHUNK_SIZE = 5000
 
 
+#: SQL fragment for GL queries: only the authoritative finance book and entries without one.
+#: The query's params must carry ``finance_book`` (see :attr:`ExtractionContext.finance_book`).
+FINANCE_BOOK_CONDITION = "AND IFNULL(gle.finance_book, '') IN ('', %(finance_book)s)"
+
+
 def iter_chunks(query: str, params: dict, chunk_size: int):
 	"""Yield rows of ``query`` in chunks; the query must be written without LIMIT."""
 	start = 0
@@ -57,6 +62,10 @@ class ExtractionContext:
 	to_date: str
 	currency: str
 	protocol: Protocol
+	#: The company's authoritative finance book (``Company.default_finance_book``); empty
+	#: when the company keeps none. Journal, open items and asset values follow it: GL
+	#: entries of this book plus entries without a finance book.
+	finance_book: str = ""
 	chunk_size: int = DEFAULT_CHUNK_SIZE
 	#: Shared between extractors, e.g. the open items are needed by two tables.
 	cache: dict = field(default_factory=dict, repr=False)

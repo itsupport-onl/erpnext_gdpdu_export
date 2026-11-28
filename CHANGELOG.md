@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Geändert
+- **Maßgebliches Finanzbuch.** Journal, Geschäftspartner mit Bewegung und offene Posten
+  exportieren aus `GL Entry` nur noch die Buchungen des Standard-Finanzbuchs des Unternehmens
+  (`Company.default_finance_book`) sowie Buchungen ohne Finanzbuch, wie ERPNext selbst Bilanz
+  und GuV filtert. Buchungen eines parallelen Finanzbuchs (etwa einer Steuerbilanz) sind kein
+  Teil des Pakets mehr. Ohne Standard-Finanzbuch ändert sich nichts. Das Finanzbuch steht im
+  Prüfprotokoll, in der LIESMICH und im DataSupplier-Kommentar der index.xml (Review 2).
+- `anlagegueter.csv`: neue Spalte **Finanzbuch** nach `Menge` (auch in der index.xml). Sie
+  nennt das maßgebliche Finanzbuch, aus dem Abschreibungsparameter, kumulierte Abschreibung
+  und Buchwert stammen; leer, wenn das Unternehmen keines führt.
+- **Paketprüfung** („Paket prüfen“, `verify_export`): Vollständigkeit und Strukturprüfung
+  werden getrennt ausgewiesen (`complete`, `validation_performed`, `validation_valid`).
+  `ok` gilt nur, wenn alle Dateien vorhanden sind, die index.xml nicht leer ist und die
+  Validierung gegen die DTD tatsächlich lief und bestanden wurde. Eine unlesbare DTD, eine
+  fehlende Validierungsbibliothek oder eine leere index.xml melden ein Problem statt eines
+  uneingeschränkten Erfolgs (Review 4).
+
+### Behoben
+- Anlagenbuchhaltung mit mehreren Finanzbüchern: Die Abschreibungsparameter kamen aus der
+  ersten Finanzbuchzeile der Anlage, die gebuchten Abschreibungen wurden aber über alle
+  Finanzbücher summiert; bei paralleler Abschreibung in zwei Büchern war der Buchwert zu
+  niedrig. Jetzt stammen Parameter, gebuchte Abschreibungen und Buchwert durchgängig aus dem
+  maßgeblichen Finanzbuch (Standard-Finanzbuch des Unternehmens; fehlt eine passende Zeile,
+  die Zeile ohne Finanzbuch, sonst die erste). Führt eine Anlage weitere Bücher, meldet das
+  Prüfprotokoll `multiple_finance_books`; `abschreibungen.csv` behält die Zeilen aller Bücher
+  (Spalte Finanzbuch). Regel in SPEC.md, Stufe 3 (Review 2).
+- Unternehmen und Zeitraum eines gestarteten Exports (Warteschlange, läuft, fertig oder
+  fehlgeschlagen) sind unveränderlich; das Formular zeigt die Felder schreibgeschützt, der
+  Server weist Änderungen ab. Der Hintergrundjob erhält Unternehmen und Zeitraum beim
+  Einreihen als Momentaufnahme und bricht ab, wenn das Dokument beim Ausführen davon
+  abweicht. Damit beschreiben Dokument, Prüfprotokoll und angehängtes Paket immer denselben
+  Lauf; andere Parameter brauchen einen neuen Export, etwa über „Duplizieren“ (Review 1).
+- Die Schnittstelle beachtet Datensatzberechtigungen: `list_exports`, `company_overview`,
+  `delete_old_exports` und `list_companies` lesen mit `get_list` statt `get_all`, jede
+  Unternehmensangabe wird mit `has_permission` am Unternehmen geprüft, der
+  Einstellungsdatensatz zusätzlich am Datensatz. Ein Accounts Manager mit Zugriff nur auf
+  Firma A erhält für Firma B eine Berechtigungsfehlermeldung statt Metadaten, Einstellungen
+  oder Anhangs-URLs (Review 3).
+- `get_dtd_status` (und damit `company_overview`) prüft die Leseberechtigung an den GDPdU Export
+  Settings über die Rolle statt über das Dokument: Frappe wertet Benutzerberechtigungen eines
+  Einzel-DocTypes an dessen Link-Feldern aus, sodass ein auf Firma A beschränkter Nutzer den
+  DTD-Status verlor, sobald als Standardunternehmen Firma B hinterlegt war (Review 3).
+- Der Upload der DTD in den GDPdU Export Settings wird mit lxml geparst; eine abgeschnittene
+  oder beschädigte Datei, die nur noch die DataSet-Markierung enthält, wird abgewiesen. Ist
+  die hinterlegte DTD beim Export unlesbar, meldet das Prüfprotokoll die Warnung
+  `validation_skipped` statt die Prüfung still zu überspringen; eine leere index.xml gilt
+  bei der Validierung als ungültig (Review 4).
+
 ## [0.3.1] - 2026-11-27
 
 ### Hinzugefügt

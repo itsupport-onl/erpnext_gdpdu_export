@@ -7,13 +7,16 @@ server of Frappe 16 call them.
 
 from __future__ import annotations
 
+import io
+import zipfile
 from unittest.mock import patch
 
 import frappe
 from frappe.utils import add_days, nowdate
 
 from erpnext_gdpdu_export import api
-from erpnext_gdpdu_export.gdpdu.index_xml import DTD_FILE_NAME
+from erpnext_gdpdu_export.gdpdu.dtd import ValidationResult, get_dtd, read_attachment_bytes
+from erpnext_gdpdu_export.gdpdu.index_xml import DTD_FILE_NAME, INDEX_FILE_NAME
 from erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_company_settings.gdpdu_company_settings import (
 	ensure_company_settings,
 )
@@ -27,6 +30,24 @@ from erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_export.test_gdpdu_export im
 	create_fixtures,
 )
 from erpnext_gdpdu_export.tests.base import AppTestCase
+from erpnext_gdpdu_export.tests.test_index_xml import TRUNCATED_DTD, substitute_dtd_reason
+
+#: A user who may work with exports, but only for the first test company.
+RESTRICTED_USER = "_test_gdpdu_firma_a@example.com"
+
+EXPORT_MODULE = "erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_export.gdpdu_export"
+
+
+def rewrite_zip(content: bytes, replacements: dict[str, bytes]) -> bytes:
+	"""Return ``content`` with the given members replaced or added."""
+	target = io.BytesIO()
+	with zipfile.ZipFile(io.BytesIO(content)) as source, zipfile.ZipFile(target, "w") as result:
+		for name in source.namelist():
+			result.writestr(name, replacements.get(name, source.read(name)))
+		for name, data in replacements.items():
+			if name not in source.namelist():
+				result.writestr(name, data)
+	return target.getvalue()
 
 
 class TestApi(AppTestCase):
@@ -104,6 +125,61 @@ class TestApi(AppTestCase):
 			api.start_export(name)
 		self.assertRaises(frappe.ValidationError, api.start_export, name)
 
+	# ------------------------------------------------------------ parameters
+
+	def test_parameters_of_a_started_export_are_frozen(self):
+		"""Review 1: company and period cannot change once the export was started."""
+		other_date = add_days(self.to_date, -30)
+
+		draft = frappe.get_doc("GDPdU Export", self.create()["name"])
+		draft.to_date = other_date
+		draft.save()
+		self.assertEqual(str(draft.to_date), other_date)
+
+		queued = frappe.get_doc("GDPdU Export", self.create()["name"])
+		with patch("frappe.enqueue"):
+			queued.start_export()
+		queued.reload()
+		queued.company = SUBSIDIARY
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			queued.save()
+		self.assertIn("gestarteten Exports", str(ctx.exception))
+		queued.reload()
+		queued.to_date = other_date
+		self.assertRaises(frappe.ValidationError, queued.save)
+
+		finished_name = self.create()["name"]
+		self.run_job(finished_name)
+		finished = frappe.get_doc("GDPdU Export", finished_name)
+		finished.from_date = add_days(self.from_date, 10)
+		self.assertRaises(frappe.ValidationError, finished.save)
+		finished.reload()
+		finished.save()  # unchanged parameters still save
+		status = api.get_export_status(finished_name)
+		self.assertEqual(status["company"], COMPANY)
+		self.assertEqual(str(status["from_date"]), self.from_date)
+		self.assertTrue(status["export_file"])
+
+	def test_job_refuses_parameters_changed_after_queueing(self):
+		"""Review 1: the worker builds what was queued, never what the document says later."""
+		name = self.create()["name"]
+		with patch("frappe.enqueue") as enqueue:
+			api.start_export(name)
+		queued = enqueue.call_args.kwargs
+		self.assertEqual(queued["company"], COMPANY)
+		self.assertEqual(queued["from_date"], self.from_date)
+		self.assertEqual(queued["to_date"], self.to_date)
+
+		# A direct database write bypasses the frozen-parameter validation.
+		frappe.db.set_value("GDPdU Export", name, "to_date", add_days(self.to_date, -30))
+		run_export(name, company=queued["company"], from_date=queued["from_date"], to_date=queued["to_date"])
+
+		status = api.get_export_status(name)
+		self.assertEqual(status["status"], "Fehlgeschlagen")
+		self.assertIn("nach dem Einreihen geändert", status["error_message"])
+		self.assertFalse(status["export_file"])
+		self.assertEqual(status["files"], [])
+
 	# ------------------------------------------------------------------ status
 
 	def test_status_after_a_run_carries_protocol_files_and_warnings(self):
@@ -150,11 +226,72 @@ class TestApi(AppTestCase):
 		self.assertEqual(result["missing_files"], [])
 		self.assertIn("journal.csv", result["files_in_package"])
 		if result["dtd_included"]:
+			if reason := substitute_dtd_reason(get_dtd().content):
+				self.skipTest(reason)
 			self.assertTrue(result["ok"], result["problems"])
 			self.assertTrue(result["validation_valid"])
 		else:
 			self.assertFalse(result["ok"])
 			self.assertIn(DTD_FILE_NAME, result["message"])
+
+	def test_verify_package_separates_completeness_from_structure(self):
+		"""Review 4: unreadable DTD, empty index.xml or skipped validation are never ok."""
+		name = self.create()["name"]
+		self.run_job(name)
+		original = api.verify_export(name)
+		self.assertTrue(original["complete"], original["problems"])
+		content = read_attachment_bytes(frappe.get_doc("File", {"file_url": self._export_file(name)}))
+
+		def verify_with(package: bytes) -> dict:
+			with patch(f"{EXPORT_MODULE}.read_attachment_bytes", return_value=package):
+				return api.verify_export(name)
+
+		truncated = verify_with(rewrite_zip(content, {DTD_FILE_NAME: TRUNCATED_DTD}))
+		self.assertTrue(truncated["complete"])
+		self.assertFalse(truncated["validation_performed"])
+		self.assertFalse(truncated["validation_valid"])
+		self.assertFalse(truncated["ok"])
+		self.assertIn("konnte nicht ausgeführt werden", truncated["message"])
+
+		empty = verify_with(rewrite_zip(content, {INDEX_FILE_NAME: b""}))
+		self.assertFalse(empty["complete"])
+		self.assertFalse(empty["ok"])
+		self.assertEqual(empty["missing_files"], [])
+		self.assertIn("ist leer", empty["message"])
+
+		skipped = ValidationResult(skipped_reason="Die Bibliothek lxml ist nicht installiert.")
+		with patch(f"{EXPORT_MODULE}.validate_index_xml", return_value=skipped):
+			without_library = api.verify_export(name)
+		self.assertTrue(without_library["complete"] == original["complete"])
+		self.assertFalse(without_library["validation_performed"])
+		self.assertFalse(without_library["ok"])
+		self.assertIn("lxml", without_library["message"])
+
+	def _export_file(self, name: str) -> str:
+		return frappe.db.get_value("GDPdU Export", name, "export_file")
+
+	def test_settings_reject_a_truncated_dtd(self):
+		"""Review 4: the DataSet marker alone does not make an upload a usable DTD."""
+		try:
+			import lxml  # noqa: F401
+		except ImportError:
+			self.skipTest("lxml not installed")
+
+		broken = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "_test_gdpdu_truncated.dtd",
+				"is_private": 1,
+				"content": TRUNCATED_DTD,
+			}
+		).insert()
+		self.addCleanup(frappe.delete_doc, "File", broken.name, force=True)
+
+		settings = frappe.get_doc("GDPdU Export Settings")
+		settings.dtd_file = broken.file_url
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			settings.validate()
+		self.assertIn("nicht verwendbar", str(ctx.exception))
 
 	def test_verify_package_without_a_package(self):
 		name = self.create()["name"]
@@ -236,6 +373,66 @@ class TestApi(AppTestCase):
 		years = api.fiscal_years_for_company(COMPANY)
 		self.assertTrue(years)
 		self.assertTrue(all({"name", "from_date", "to_date", "closed"} <= set(year) for year in years))
+
+	def test_company_restricted_user_cannot_read_the_other_company(self):
+		"""Review 3: an Accounts Manager limited to company A gets nothing of company B."""
+		own = self.create()["name"]
+		foreign = self.create(SUBSIDIARY)["name"]
+		self.run_job(foreign)
+		self.ensure_restricted_user()
+
+		frappe.set_user(RESTRICTED_USER)
+		try:
+			for call in (
+				lambda: api.list_exports(SUBSIDIARY),
+				lambda: api.company_overview(SUBSIDIARY),
+				lambda: api.fiscal_years_for_company(SUBSIDIARY),
+				lambda: api.get_company_settings_status(SUBSIDIARY),
+				lambda: api.create_company_settings(SUBSIDIARY),
+				lambda: api.create_export(SUBSIDIARY, from_date=self.from_date, to_date=self.to_date),
+				lambda: api.delete_old_exports(SUBSIDIARY, keep=1, dry_run=1),
+				lambda: api.get_export_status(foreign),
+				lambda: api.verify_export(foreign),
+				lambda: api.download_package(foreign),
+				lambda: api.start_export(foreign),
+			):
+				self.assertRaises(frappe.PermissionError, call)
+
+			companies = [row["company"] for row in api.list_companies()]
+			self.assertIn(COMPANY, companies)
+			self.assertNotIn(SUBSIDIARY, companies)
+
+			self.assertEqual([row.name for row in api.list_exports(COMPANY)], [own])
+			overview = api.company_overview(COMPANY)
+			self.assertEqual(overview["export_counts"], {"Entwurf": 1})
+			self.assertEqual(api.get_company_settings_status(COMPANY)["company"], COMPANY)
+			self.assertEqual(api.get_export_status(own)["company"], COMPANY)
+		finally:
+			frappe.set_user("Administrator")
+
+	def ensure_restricted_user(self) -> None:
+		if not frappe.db.exists("User", RESTRICTED_USER):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": RESTRICTED_USER,
+					"first_name": "GDPdU Firma A",
+					"send_welcome_email": 0,
+					"roles": [{"role": "Accounts Manager"}],
+				}
+			).insert(ignore_permissions=True)
+		if not frappe.db.exists(
+			"User Permission", {"user": RESTRICTED_USER, "allow": "Company", "for_value": COMPANY}
+		):
+			frappe.get_doc(
+				{
+					"doctype": "User Permission",
+					"user": RESTRICTED_USER,
+					"allow": "Company",
+					"for_value": COMPANY,
+				}
+			).insert(ignore_permissions=True)
+		frappe.clear_cache(user=RESTRICTED_USER)
 
 	def test_lookups_need_read_permission_on_exports(self):
 		"""ERP-035: fiscal years and export scope only for users who may read exports."""
