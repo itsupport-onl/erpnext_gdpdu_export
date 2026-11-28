@@ -28,6 +28,18 @@
   ausgeblendet, was danach storniert wurde, steht mit seinen ursprünglichen Buchungen im
   Paket (Journal, OPOS, Debitoren/Kreditoren, Rechnungen, Positionen, Zahlungen,
   Zuordnungen). Regel in SPEC.md, „Stichtagsprinzip bei Stornierungen“.
+- Nachprüfung zu Review 5: Der Stornozeitpunkt wird an den Gegenbuchungen mit dem Vermerk
+  „On cancellation of“ erkannt, nicht mehr nur an `is_cancelled = 1`. Im unveränderlichen
+  Hauptbuch von ERPNext v16 bleiben Original und Gegenbuchung aktiv; Rechnungen, Positionen,
+  Zahlungen und Zuordnungen eines nach dem Stichtag stornierten Belegs fehlten dort, obwohl
+  seine Buchungen im Journal standen. Beide Hauptbuchmodi sind jetzt getestet.
+- Nachprüfung zu Review 3: `company_overview` und `create_company_settings` prüfen die
+  Datensatzberechtigung an den GDPdU Company Settings, bevor sie einen vorhandenen
+  Datensatz zurückgeben; vorher griff die Prüfung nur im direkten Einstellungsendpunkt.
+- Nachprüfung zu Review 4: Eine leere DTD im Paket macht die Paketprüfung unvollständig und
+  lässt die Strukturprüfung aus, statt stillschweigend gegen die auf dem Server hinterlegte
+  DTD zu prüfen; die Strukturprüfung läuft ausschließlich gegen die DTD des Pakets. Der
+  Prüf-Test erzeugt sich seine DTD aus der index.xml und braucht keine vorbereitete Site.
 - **Protokollsummen** (Review 5): Summe Soll und Summe Haben im Prüfprotokoll werden aus
   den je Zeile kaufmännisch auf zwei Nachkommastellen gerundeten Beträgen gebildet, also
   aus den Werten der CSV-Zellen; vorher summierten sie die ungerundeten Hauptbuchwerte und

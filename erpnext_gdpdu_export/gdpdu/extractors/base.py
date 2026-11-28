@@ -29,16 +29,19 @@ def cancelled_after_key_date(voucher_type: str, voucher_no: str) -> str:
 	"""SQL predicate: the voucher named by the two SQL expressions was cancelled after ``to_date``.
 
 	ERPNext's classic ledger cancels a voucher by flagging its rows ``is_cancelled = 1``
-	and inserting mirrored rows with the same flag and the same posting date; only the
-	mirrored rows' ``creation`` records when that happened. The export shows the books as
-	they stood at the key date: a voucher cancelled afterwards was booked then. Without
-	mirrored rows the predicate is NULL, i.e. false, and the voucher stays hidden. The
-	query's params must carry ``to_date``.
+	and inserting mirrored rows with the same flag and the same posting date; the
+	immutable ledger of v16 keeps every row live and posts the mirrored rows on the
+	cancellation date. In both modes the mirrored rows carry the remark
+	"On cancellation of" and their ``creation`` records when that happened, so the
+	predicate reads neither ``is_cancelled`` nor ``posting_date``. The export shows the
+	books as they stood at the key date: a voucher cancelled afterwards was booked then.
+	Without mirrored rows the predicate is NULL, i.e. false, and a cancelled voucher stays
+	hidden. The query's params must carry ``to_date``.
 	"""
 	return f"""(
 			SELECT DATE(MIN(rev.creation)) FROM `tabGL Entry` rev
 			WHERE rev.voucher_type = {voucher_type} AND rev.voucher_no = {voucher_no}
-				AND rev.is_cancelled = 1 AND rev.remarks LIKE '{REVERSAL_REMARK}'
+				AND rev.remarks LIKE '{REVERSAL_REMARK}'
 		) > %(to_date)s"""
 
 
@@ -46,8 +49,8 @@ def cancelled_after_key_date(voucher_type: str, voucher_no: str) -> str:
 #: rows of a cancelled voucher only if the cancellation came after ``to_date``, and then
 #: only the original rows, never the mirrored ones. A voucher cancelled on or before the
 #: key date disappears entirely, as in ERPNext's own ledger reports. The immutable ledger
-#: of ERPNext v16 posts mirrored rows as live entries on the cancellation date instead,
-#: which needs no special case.
+#: of ERPNext v16 posts mirrored rows as live entries on the cancellation date instead;
+#: they pass the first branch like any other live row.
 GL_ENTRY_BOOKED_CONDITION = f"""AND (
 			IFNULL(gle.is_cancelled, 0) = 0
 			OR (

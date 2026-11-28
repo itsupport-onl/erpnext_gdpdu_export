@@ -18,7 +18,12 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import getdate, now_datetime
 
-from erpnext_gdpdu_export.gdpdu.dtd import get_dtd, read_attachment_bytes, validate_index_xml
+from erpnext_gdpdu_export.gdpdu.dtd import (
+	ValidationResult,
+	get_dtd,
+	read_attachment_bytes,
+	validate_index_xml,
+)
 from erpnext_gdpdu_export.gdpdu.index_xml import DTD_FILE_NAME, INDEX_FILE_NAME
 from erpnext_gdpdu_export.gdpdu.package import PROTOCOL_FILE_NAME, README_FILE_NAME, build_package
 from erpnext_gdpdu_export.gdpdu.schema import get_tables
@@ -215,8 +220,9 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 	def verify_package(self) -> dict:
 		"""Re-check the attached ZIP: completeness and structure, reported separately.
 
-		``complete``: every declared file is present and index.xml is not empty.
-		``validation_valid``: index.xml was validated against the DTD and passed.
+		``complete``: every declared file is present, index.xml and the DTD are not empty.
+		``validation_valid``: index.xml was validated against the DTD *of the package* and
+		passed; the server's DTD only steps in for information when the package has none.
 		``ok`` requires both; a DTD that cannot be read, a missing validation library or an
 		empty index.xml never yield an unrestricted success.
 		"""
@@ -256,9 +262,17 @@ class GDPdUExport(ExplicitCompanyMixin, Document):
 			completeness.append(f"Die Datei {INDEX_FILE_NAME} ist leer.")
 		if DTD_FILE_NAME not in names:
 			completeness.append(f"Die Datei {DTD_FILE_NAME} fehlt im Paket.")
+		elif not dtd_content.strip():
+			completeness.append(f"Die Datei {DTD_FILE_NAME} im Paket ist leer.")
 
 		structure: list[str] = []
-		validation = validate_index_xml(index_xml, dtd_content or get_dtd().content)
+		if dtd_content is None:
+			# Incomplete anyway; the server's DTD still tells whether the index.xml is sound.
+			validation = validate_index_xml(index_xml, get_dtd().content)
+		elif not dtd_content.strip():
+			validation = ValidationResult(skipped_reason=f"Die Datei {DTD_FILE_NAME} im Paket ist leer.")
+		else:
+			validation = validate_index_xml(index_xml, dtd_content)
 		if not validation.performed:
 			structure.append(
 				"Die Strukturprüfung der index.xml konnte nicht ausgeführt werden: "

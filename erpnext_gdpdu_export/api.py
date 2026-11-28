@@ -217,6 +217,7 @@ def company_overview(company: str, limit: int = 10) -> dict:
 	"""Everything an assistant needs to judge the state of one company's exports."""
 	frappe.has_permission(EXPORT_DOCTYPE, "read", throw=True)
 	_require_company(company)
+	_check_settings_permission(company, "read")
 
 	settings = get_company_settings(company)
 	exports = list_exports(company, limit=limit)
@@ -346,7 +347,10 @@ def create_company_settings(company: str) -> dict:
 	"""Create the settings record of ``company`` from its master data if it is missing."""
 	frappe.has_permission(SETTINGS_DOCTYPE, "create", throw=True)
 	_require_company(company)
+	# An existing record is returned as well, so it needs the record permission.
+	_check_settings_permission(company, "read")
 	name = ensure_company_settings(company)
+	frappe.has_permission(SETTINGS_DOCTYPE, "read", doc=name, throw=True)
 	return {"name": name, **get_company_settings(company).as_dict()}
 
 

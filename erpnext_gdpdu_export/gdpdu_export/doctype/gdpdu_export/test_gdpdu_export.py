@@ -155,7 +155,9 @@ class TestGDPdUExport(AppTestCase):
 		self.assertIn("8400", accounts)
 		self.assertIn("1776", accounts)
 
-		revenue = [row for row in rows if row["Konto"] == "8400"][0]
+		# The fixture invoice, not the storno pair of the cancelled test invoices.
+		invoice = self.read_csv(files, "ausgangsrechnungen.csv")[0]["Belegnummer"]
+		revenue = [row for row in rows if row["Konto"] == "8400" and row["Belegnummer"] == invoice][0]
 		self.assertEqual(revenue["Haben"], "1000,00")
 		self.assertEqual(revenue["Soll"], "0,00")
 		self.assertEqual(revenue["Waehrung"], "EUR")
@@ -420,6 +422,65 @@ class TestGDPdUExport(AppTestCase):
 
 		files = self.read_package(self.build())
 		self.assertNotIn(invoice, {row["Belegnummer"] for row in self.read_csv(files, "journal.csv")})
+
+	def test_voucher_cancelled_after_the_key_date_in_the_immutable_ledger(self):
+		"""Follow-up to review 5: the immutable ledger of v16 keeps the mirrored rows live."""
+		if not frappe.get_meta("Accounts Settings").has_field("enable_immutable_ledger"):
+			self.skipTest("this ERPNext version has no immutable ledger")
+
+		next_year = f"{self.year + 1}-01-01"
+		with_immutable_ledger(True)
+		try:
+			invoice = create_cancelled_invoice(self.accounts, f"{CANCELLED_INVOICE_REMARK} (immutable)")
+		finally:
+			with_immutable_ledger(False)
+
+		try:
+			# Mirrored rows are live and dated on the cancellation, here next year.
+			set_cancellation_time(invoice, f"{next_year} 09:00:00", posting_date=next_year)
+			self.assertEqual(
+				frappe.db.count("GL Entry", {"voucher_no": invoice, "is_cancelled": 1}),
+				0,
+				"the immutable ledger must not flag rows; is Enable Immutable Ledger effective?",
+			)
+
+			result = self.build()
+			files = self.read_package(result)
+			journal = [row for row in self.read_csv(files, "journal.csv") if row["Belegnummer"] == invoice]
+			self.assertEqual(len(journal), 3, journal)
+			self.assertEqual(self._open_amount(files, invoice), "119,00")
+			self.assertIn(
+				invoice, {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
+			)
+			self.assertIn(
+				invoice,
+				{row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen_positionen.csv")},
+			)
+			self.assertTrue(result.protocol.is_balanced)
+
+			# Next year: the mirrored rows are regular bookings of that period, the invoice is settled.
+			files = self.read_package(build_package(COMPANY, next_year, f"{self.year + 1}-12-31"))
+			mirrored = [row for row in self.read_csv(files, "journal.csv") if row["Belegnummer"] == invoice]
+			self.assertEqual(len(mirrored), 3, mirrored)
+			self.assertTrue(all(row["Buchungstext"].startswith("On cancellation") for row in mirrored))
+			self.assertIsNone(self._open_amount(files, invoice))
+			self.assertNotIn(
+				invoice, {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
+			)
+		finally:
+			# Back into the period: a storno pair in this year's journal, nothing open, no document.
+			set_cancellation_time(invoice, f"{self.from_date} 09:00:00", posting_date=self.from_date)
+			frappe.db.commit()
+
+		files = self.read_package(self.build())
+		self.assertIsNone(self._open_amount(files, invoice))
+		self.assertNotIn(
+			invoice, {row["Belegnummer"] for row in self.read_csv(files, "ausgangsrechnungen.csv")}
+		)
+
+	def _open_amount(self, files: dict[str, bytes], voucher: str) -> str | None:
+		rows = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
+		return rows[voucher]["OffenerBetrag"] if voucher in rows else None
 
 	def test_protocol_totals_equal_the_journal_columns(self):
 		"""Review 5: the totals are sums of the CSV cells, not of the unrounded ledger."""
@@ -831,10 +892,10 @@ def create_sales_invoice(accounts: dict[str, str]) -> str:
 CANCELLED_INVOICE_REMARK = "Storno nach Stichtag GDPdU"
 
 
-def create_cancelled_invoice(accounts: dict[str, str]) -> str:
+def create_cancelled_invoice(accounts: dict[str, str], remark: str = CANCELLED_INVOICE_REMARK) -> str:
 	"""A submitted and cancelled invoice of 100 + 19 % in the current period."""
 	existing = frappe.db.get_value(
-		"Sales Invoice", {"company": COMPANY, "remarks": CANCELLED_INVOICE_REMARK, "docstatus": 2}, "name"
+		"Sales Invoice", {"company": COMPANY, "remarks": remark, "docstatus": 2}, "name"
 	)
 	if existing:
 		return existing
@@ -852,7 +913,7 @@ def create_cancelled_invoice(accounts: dict[str, str]) -> str:
 			"price_list_currency": "EUR",
 			"plc_conversion_rate": 1,
 			"debit_to": accounts["1400"],
-			"remarks": CANCELLED_INVOICE_REMARK,
+			"remarks": remark,
 			"items": [
 				{
 					"item_code": ITEM,
@@ -881,14 +942,26 @@ def create_cancelled_invoice(accounts: dict[str, str]) -> str:
 	return invoice.name
 
 
-def set_cancellation_time(voucher_no: str, timestamp: str) -> None:
-	"""Date the mirrored GL rows of a cancelled voucher, i.e. the moment of cancellation."""
-	frappe.db.sql(
-		"""UPDATE `tabGL Entry` SET creation = %(timestamp)s
-		WHERE voucher_no = %(voucher_no)s AND is_cancelled = 1
-			AND remarks LIKE 'On cancellation of %%'""",
-		{"timestamp": timestamp, "voucher_no": voucher_no},
-	)
+def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | None = None) -> None:
+	"""Date the mirrored ledger rows of a cancelled voucher, i.e. the moment of cancellation.
+
+	``posting_date`` moves the mirrored rows' posting date as well, which the immutable
+	ledger sets to the cancellation date.
+	"""
+	for table in ("GL Entry", "Payment Ledger Entry"):
+		frappe.db.sql(
+			f"""UPDATE `tab{table}` SET creation = %(timestamp)s,
+				posting_date = COALESCE(%(posting_date)s, posting_date)
+			WHERE voucher_no = %(voucher_no)s AND remarks LIKE 'On cancellation of %%'""",
+			{"timestamp": timestamp, "posting_date": posting_date, "voucher_no": voucher_no},
+		)
+
+
+def with_immutable_ledger(enabled: bool) -> None:
+	"""Switch the v16 immutable ledger of Accounts Settings (no-op on versions without it)."""
+	if frappe.get_meta("Accounts Settings").has_field("enable_immutable_ledger"):
+		frappe.db.set_single_value("Accounts Settings", "enable_immutable_ledger", int(enabled))
+		frappe.clear_cache(doctype="Accounts Settings")
 
 
 def create_purchase_invoice(accounts: dict[str, str]) -> str:

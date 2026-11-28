@@ -30,10 +30,15 @@ from erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_export.test_gdpdu_export im
 	create_fixtures,
 )
 from erpnext_gdpdu_export.tests.base import AppTestCase
-from erpnext_gdpdu_export.tests.test_index_xml import TRUNCATED_DTD, substitute_dtd_reason
+from erpnext_gdpdu_export.tests.test_index_xml import (
+	TRUNCATED_DTD,
+	permissive_dtd_for,
+	substitute_dtd_reason,
+)
 
 #: A user who may work with exports, but only for the first test company.
 RESTRICTED_USER = "_test_gdpdu_firma_a@example.com"
+SETTINGS_RESTRICTED_USER = "_test_gdpdu_einstellungen_a@example.com"
 
 EXPORT_MODULE = "erpnext_gdpdu_export.gdpdu_export.doctype.gdpdu_export.gdpdu_export"
 
@@ -238,13 +243,29 @@ class TestApi(AppTestCase):
 		"""Review 4: unreadable DTD, empty index.xml or skipped validation are never ok."""
 		name = self.create()["name"]
 		self.run_job(name)
-		original = api.verify_export(name)
-		self.assertTrue(original["complete"], original["problems"])
-		content = read_attachment_bytes(frappe.get_doc("File", {"file_url": self._export_file(name)}))
+		produced = read_attachment_bytes(frappe.get_doc("File", {"file_url": self._export_file(name)}))
 
 		def verify_with(package: bytes) -> dict:
 			with patch(f"{EXPORT_MODULE}.read_attachment_bytes", return_value=package):
 				return api.verify_export(name)
+
+		# Independent of the site's DTD: the package gets a synthetic DTD that fits its
+		# own index.xml, so a fresh site without any DTD runs this test as well.
+		with zipfile.ZipFile(io.BytesIO(produced)) as archive:
+			synthetic = permissive_dtd_for(archive.read(INDEX_FILE_NAME))
+		content = rewrite_zip(produced, {DTD_FILE_NAME: synthetic})
+		original = verify_with(content)
+		self.assertTrue(original["complete"], original["problems"])
+		self.assertTrue(original["validation_performed"])
+		self.assertTrue(original["ok"], original["problems"])
+
+		# Empty DTD in the package: never ok, and never replaced by the server's DTD.
+		empty_dtd = verify_with(rewrite_zip(content, {DTD_FILE_NAME: b""}))
+		self.assertTrue(empty_dtd["dtd_included"])
+		self.assertFalse(empty_dtd["complete"])
+		self.assertFalse(empty_dtd["validation_performed"])
+		self.assertFalse(empty_dtd["ok"])
+		self.assertIn("im Paket ist leer", empty_dtd["message"])
 
 		truncated = verify_with(rewrite_zip(content, {DTD_FILE_NAME: TRUNCATED_DTD}))
 		self.assertTrue(truncated["complete"])
@@ -261,8 +282,8 @@ class TestApi(AppTestCase):
 
 		skipped = ValidationResult(skipped_reason="Die Bibliothek lxml ist nicht installiert.")
 		with patch(f"{EXPORT_MODULE}.validate_index_xml", return_value=skipped):
-			without_library = api.verify_export(name)
-		self.assertTrue(without_library["complete"] == original["complete"])
+			without_library = verify_with(content)
+		self.assertTrue(without_library["complete"])
 		self.assertFalse(without_library["validation_performed"])
 		self.assertFalse(without_library["ok"])
 		self.assertIn("lxml", without_library["message"])
@@ -409,6 +430,58 @@ class TestApi(AppTestCase):
 			self.assertEqual(api.get_export_status(own)["company"], COMPANY)
 		finally:
 			frappe.set_user("Administrator")
+
+	def test_settings_restricted_user_gets_no_foreign_settings(self):
+		"""Follow-up to review 3: a restriction on the settings record alone is enforced.
+
+		The user may read every company, but a User Permission limits GDPdU Company Settings
+		to company A's record; the overview and the create call must not hand out company B's.
+		"""
+		self.create(SUBSIDIARY)
+		self.ensure_settings_restricted_user()
+
+		frappe.set_user(SETTINGS_RESTRICTED_USER)
+		try:
+			for call in (
+				lambda: api.company_overview(SUBSIDIARY),
+				lambda: api.get_company_settings_status(SUBSIDIARY),
+				lambda: api.create_company_settings(SUBSIDIARY),
+			):
+				self.assertRaises(frappe.PermissionError, call)
+
+			# The exports of company B themselves are not restricted for this user.
+			self.assertTrue(api.list_exports(SUBSIDIARY))
+			self.assertEqual(api.company_overview(COMPANY)["settings"]["company"], COMPANY)
+			self.assertEqual(api.create_company_settings(COMPANY)["company"], COMPANY)
+		finally:
+			frappe.set_user("Administrator")
+
+	def ensure_settings_restricted_user(self) -> None:
+		"""Accounts Manager without company restriction, settings limited to company A."""
+		if not frappe.db.exists("User", SETTINGS_RESTRICTED_USER):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": SETTINGS_RESTRICTED_USER,
+					"first_name": "GDPdU Einstellungen A",
+					"send_welcome_email": 0,
+					"roles": [{"role": "Accounts Manager"}],
+				}
+			).insert(ignore_permissions=True)
+		allowed = ensure_company_settings(COMPANY)
+		if not frappe.db.exists(
+			"User Permission",
+			{"user": SETTINGS_RESTRICTED_USER, "allow": "GDPdU Company Settings", "for_value": allowed},
+		):
+			frappe.get_doc(
+				{
+					"doctype": "User Permission",
+					"user": SETTINGS_RESTRICTED_USER,
+					"allow": "GDPdU Company Settings",
+					"for_value": allowed,
+				}
+			).insert(ignore_permissions=True)
+		frappe.clear_cache(user=SETTINGS_RESTRICTED_USER)
 
 	def ensure_restricted_user(self) -> None:
 		if not frappe.db.exists("User", RESTRICTED_USER):

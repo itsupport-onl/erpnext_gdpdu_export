@@ -24,8 +24,12 @@ deren `creation`. Daraus folgt für alle Tabellen:
 - Ohne auffindbare Gegenbuchung bleibt ein als storniert markierter Beleg ausgeblendet.
 
 Mit dem unveränderlichen Hauptbuch von ERPNext v16 (*Accounts Settings → Enable Immutable
-Ledger*) sind Gegenbuchungen reguläre Buchungen zum Stornodatum; die Regel greift dann von
-selbst. Im klassischen Hauptbuch tragen die Gegenbuchungen das ursprüngliche
+Ledger*) bleiben Original und Gegenbuchung aktiv (`is_cancelled = 0`) und die Gegenbuchung
+trägt das Stornodatum; sie erscheint dann als reguläre Buchung im Journal ihres Zeitraums.
+Der Stornozeitpunkt wird in beiden Modi gleich bestimmt: an den Gegenbuchungen mit dem
+Vermerk „On cancellation of …“ (Anlagezeit), unabhängig von `is_cancelled`. Damit bleibt
+die Belegebene (Rechnungen, Zahlungen) in beiden Modi deckungsgleich mit dem Journal.
+Im klassischen Hauptbuch tragen die Gegenbuchungen das ursprüngliche
 Buchungsdatum, sodass ein zeitraumübergreifender Storno in keinem späteren Zeitraum als
 Buchung erscheint — ERPNext selbst zeigt ihn dort ebenfalls nicht.
 

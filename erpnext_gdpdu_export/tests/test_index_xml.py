@@ -207,6 +207,24 @@ def substitute_dtd_reason(dtd_content: str | bytes) -> str:
 	)
 
 
+def permissive_dtd_for(index_xml: str | bytes) -> bytes:
+	"""A synthetic DTD declaring every element of ``index_xml`` as ANY.
+
+	Tests that need a package with a usable DTD on a site without one (fresh CI site)
+	generate it from the package's own index.xml; structurally it validates that file.
+	"""
+	if isinstance(index_xml, bytes):
+		index_xml = index_xml.decode("utf-8")
+	root = ElementTree.fromstring(index_xml)
+	names = []
+	for element in root.iter():
+		if element.tag not in names:
+			names.append(element.tag)
+	lines = ["<!-- synthetic test DTD, generated from index.xml -->"]
+	lines += [f"<!ELEMENT {name} ANY>" for name in names]
+	return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 TRUNCATED_DTD = b"<!ELEMENT DataSet (Version?, DataSupplier?, Media+)>\n<!ELEMENT Media (Name, Tab"
 
 #: Parses, but is not the description standard.
@@ -224,6 +242,12 @@ class TestDtdChecks(unittest.TestCase):
 			import lxml  # noqa: F401
 		except ImportError:
 			self.skipTest("lxml not installed")
+
+	def test_permissive_dtd_validates_the_index_it_was_made_from(self):
+		sample = build_sample()
+		result = validate_index_xml(sample, permissive_dtd_for(sample))
+		self.assertTrue(result.performed)
+		self.assertTrue(result.valid, "\n".join(result.errors))
 
 	def test_truncated_dtd_is_rejected(self):
 		problem = check_dtd(TRUNCATED_DTD)
