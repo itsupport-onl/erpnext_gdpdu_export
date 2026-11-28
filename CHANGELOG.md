@@ -41,6 +41,14 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Nachprüfung zu den offenen Posten aus dem Zahlungs-Hauptbuch: (1) Eine nach dem Stichtag
+  stornierte Zahlung auf mehrere Rechnungen ließ die erste Rechnung wieder offen erscheinen,
+  weil nur die zuletzt geschriebene Gegenbuchung ausgeschlossen wurde; Gegenbuchungen werden
+  jetzt je Zuordnung als spätere Zeile mit umgekehrtem Vorzeichen erkannt. (2) Eine
+  Vorauszahlung, die später einer nach dem Stichtag gebuchten Rechnung zugeordnet wurde,
+  erschien unter der Nummer dieser Rechnung; die Zielrechnung wird nur verwendet, wenn sie
+  zum Stichtagsbestand derselben Partei, desselben Kontos und Finanzbuchs gehört, sonst
+  stehen Zahlungsnummer und Zahlungsbelegart. Regel in SPEC.md, Stufe 2.
 - Nachprüfung zu Review 3: `company_overview` und `create_company_settings` prüfen die
   Datensatzberechtigung an den GDPdU Company Settings, bevor sie einen vorhandenen
   Datensatz zurückgeben; vorher griff die Prüfung nur im direkten Einstellungsendpunkt.

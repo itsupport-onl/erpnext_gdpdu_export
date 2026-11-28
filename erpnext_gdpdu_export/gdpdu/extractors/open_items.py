@@ -24,47 +24,84 @@ _ACCOUNT_TYPES = {CUSTOMER: "Receivable", SUPPLIER: "Payable"}
 
 #: Rows that were booked at the key date, the payment-ledger twin of
 #: :data:`~.base.GL_ENTRY_BOOKED_CONDITION`: cancellation in the classic ledger flags the
-#: rows ``delinked`` and adds mirrored rows; a voucher cancelled after the key date keeps its
-#: original rows. ERPNext writes the mirrored ledger rows before it rewrites the GL remarks,
-#: so they carry the voucher's own remark and are told apart as the delinked rows written
-#: last. Rows delinked for other reasons (unreconciliation) have no mirrored GL rows and
-#: stay hidden.
+#: rows ``delinked`` and adds one mirrored row per allocation; a voucher cancelled after the
+#: key date keeps its original rows. ERPNext writes the mirrored ledger rows before it
+#: rewrites the GL remarks, so they carry the voucher's own remark; a mirrored row is told
+#: apart as the later row of its allocation (same settled document, account and party)
+#: with the reversed amount. Rows delinked for other reasons (unreconciliation) have no
+#: mirrored GL rows and stay hidden.
 _BOOKED = f"""AND (
 		IFNULL(ple.delinked, 0) = 0
 		OR (
 			{cancelled_after_key_date("ple.voucher_type", "ple.voucher_no")}
-			AND ple.creation < (
-				SELECT MAX(twin.creation) FROM `tabPayment Ledger Entry` twin
-				WHERE twin.voucher_type = ple.voucher_type AND twin.voucher_no = ple.voucher_no
-					AND twin.delinked = 1
+			AND NOT EXISTS (
+				SELECT 1 FROM `tabPayment Ledger Entry` orig
+				WHERE orig.voucher_type = ple.voucher_type AND orig.voucher_no = ple.voucher_no
+					AND orig.against_voucher_type = ple.against_voucher_type
+					AND orig.against_voucher_no = ple.against_voucher_no
+					AND orig.account = ple.account
+					AND IFNULL(orig.party, '') = IFNULL(ple.party, '')
+					AND orig.delinked = 1
+					AND orig.amount = -ple.amount
+					AND orig.creation < ple.creation
 			)
 		)
 	)"""
 
+#: The settled document is part of the stock at the key date: its own ledger row (a
+#: document points to itself) exists for the same party, account and finance book, booked
+#: on or before the key date and not cancelled by then. A payment matched to an invoice
+#: that is only booked after the key date (advance payment) stands for itself, as in
+#: ERPNext's receivable and payable reports.
+_TARGET_IN_STOCK = f"""EXISTS (
+			SELECT 1 FROM `tabPayment Ledger Entry` target
+			WHERE target.company = ple.company AND target.docstatus = 1
+				AND target.voucher_type = ple.against_voucher_type
+				AND target.voucher_no = ple.against_voucher_no
+				AND target.against_voucher_no = ple.against_voucher_no
+				AND IFNULL(target.party, '') = IFNULL(ple.party, '')
+				AND target.account = ple.account
+				AND IFNULL(target.finance_book, '') = IFNULL(ple.finance_book, '')
+				AND target.posting_date <= %(to_date)s
+				AND (
+					IFNULL(target.delinked, 0) = 0
+					OR {cancelled_after_key_date("target.voucher_type", "target.voucher_no")}
+				)
+		)"""
+
 #: ``amount`` is signed per account type by ERPNext: debit balances for receivables, credit
 #: balances for payables, so a positive sum is open for customers and suppliers alike.
 #: ``against_voucher_no`` is the settled document: a payment or credit note points to the
-#: invoice, everything else stands for itself.
+#: invoice, everything else stands for itself. The inner query resolves the document per
+#: row (see :data:`_TARGET_IN_STOCK`), the outer one sums per party, document and account.
 _OPEN_ITEMS = f"""
 	SELECT
-		ple.party AS party,
-		ple.against_voucher_no AS open_voucher,
-		MIN(ple.against_voucher_type) AS open_voucher_type,
-		ple.account AS account,
-		MIN(ple.posting_date) AS posting_date,
-		SUM(ple.amount) AS open_amount
-	FROM `tabPayment Ledger Entry` ple
-	WHERE ple.company = %(company)s
-		AND ple.docstatus = 1
-		AND ple.posting_date <= %(to_date)s
-		{_BOOKED}
-		AND IFNULL(ple.finance_book, '') IN ('', %(finance_book)s)
-		AND ple.party_type = %(party_type)s
-		AND IFNULL(ple.party, '') != ''
-		AND ple.account_type = %(account_type)s
-	GROUP BY ple.party, ple.against_voucher_no, ple.account
-	HAVING ROUND(SUM(ple.amount), 2) <> 0
-	ORDER BY ple.party, open_voucher
+		row.party AS party,
+		row.open_voucher AS open_voucher,
+		MIN(row.open_voucher_type) AS open_voucher_type,
+		row.account AS account,
+		MIN(row.posting_date) AS posting_date,
+		SUM(row.amount) AS open_amount
+	FROM (
+		SELECT
+			ple.party, ple.account, ple.posting_date, ple.amount,
+			CASE WHEN ple.voucher_no = ple.against_voucher_no OR {_TARGET_IN_STOCK}
+				THEN ple.against_voucher_no ELSE ple.voucher_no END AS open_voucher,
+			CASE WHEN ple.voucher_no = ple.against_voucher_no OR {_TARGET_IN_STOCK}
+				THEN ple.against_voucher_type ELSE ple.voucher_type END AS open_voucher_type
+		FROM `tabPayment Ledger Entry` ple
+		WHERE ple.company = %(company)s
+			AND ple.docstatus = 1
+			AND ple.posting_date <= %(to_date)s
+			{_BOOKED}
+			AND IFNULL(ple.finance_book, '') IN ('', %(finance_book)s)
+			AND ple.party_type = %(party_type)s
+			AND IFNULL(ple.party, '') != ''
+			AND ple.account_type = %(account_type)s
+	) row
+	GROUP BY row.party, row.open_voucher, row.account
+	HAVING ROUND(SUM(row.amount), 2) <> 0
+	ORDER BY row.party, open_voucher
 """
 
 

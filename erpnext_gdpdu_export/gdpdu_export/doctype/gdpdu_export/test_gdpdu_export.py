@@ -16,7 +16,7 @@ import zipfile
 from unittest.mock import patch
 
 import frappe
-from frappe.utils import nowdate
+from frappe.utils import now_datetime, nowdate
 
 from erpnext_gdpdu_export.gdpdu.dtd import get_dtd, validate_index_xml
 from erpnext_gdpdu_export.gdpdu.extractors import ExtractionContext, journal, taxes
@@ -417,7 +417,7 @@ class TestGDPdUExport(AppTestCase):
 			)
 		finally:
 			# Back to a cancellation inside the period, so the other tests see one invoice.
-			set_cancellation_time(invoice, f"{self.from_date} 09:00:00")
+			set_cancellation_time(invoice, str(now_datetime()))
 			frappe.db.commit()
 
 		files = self.read_package(self.build())
@@ -469,7 +469,7 @@ class TestGDPdUExport(AppTestCase):
 			)
 		finally:
 			# Back into the period: a storno pair in this year's journal, nothing open, no document.
-			set_cancellation_time(invoice, f"{self.from_date} 09:00:00", posting_date=self.from_date)
+			set_cancellation_time(invoice, str(now_datetime()), posting_date=nowdate())
 			frappe.db.commit()
 
 		files = self.read_package(self.build())
@@ -506,6 +506,66 @@ class TestGDPdUExport(AppTestCase):
 				if row["Zahlungsnummer"] == payment and row["Belegnummer"] == invoice
 			]
 			self.assertEqual([row["ZugeordneterBetrag"] for row in allocations], ["119,00"])
+		finally:
+			remove_voucher("Payment Entry", payment)
+			remove_voucher("Sales Invoice", invoice)
+			frappe.db.commit()
+
+	def test_cancelled_payment_on_two_invoices_keeps_both_settled_at_the_key_date(self):
+		"""Follow-up: one mirrored ledger row per allocation, all of them excluded.
+
+		Excluding only the mirrored row written last let the first invoice reappear as open.
+		"""
+		first = create_unpaid_invoice(self.accounts, "Zwei Rechnungen GDPdU 1", rate=100)
+		second = create_unpaid_invoice(self.accounts, "Zwei Rechnungen GDPdU 2", rate=200)
+		payment = create_allocated_payment(self.accounts, {first: 119, second: 238}, "BANK-4712-ZWEI")
+		next_year = f"{self.year + 1}-01-01"
+		try:
+			frappe.get_doc("Payment Entry", payment).cancel()
+			set_cancellation_time(payment, f"{next_year} 09:00:00")
+
+			# Key date before the cancellation: the payment still settles both invoices.
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, first))
+			self.assertIsNone(self._open_amount(files, second))
+			self.assertIsNone(self._open_amount(files, payment))
+
+			# Key date after the cancellation: both invoices are open again.
+			files = self.read_package(build_package(COMPANY, self.from_date, next_year))
+			self.assertEqual(self._open_amount(files, first), "119,00")
+			self.assertEqual(self._open_amount(files, second), "238,00")
+			self.assertIsNone(self._open_amount(files, payment))
+		finally:
+			# Back to a cancellation inside the period, so the payment stays out of this year.
+			set_cancellation_time(payment, str(now_datetime()))
+			remove_voucher("Payment Entry", payment)
+			remove_voucher("Sales Invoice", first)
+			remove_voucher("Sales Invoice", second)
+			frappe.db.commit()
+
+	def test_advance_payment_stays_under_its_own_number_before_the_invoice(self):
+		"""Follow-up: a target invoice booked after the key date is not in the stock yet."""
+		key_date = f"{self.year}-01-01"
+		invoice_date = f"{self.year}-01-02"
+		payment = invoice = None
+		try:
+			payment = create_unallocated_payment(
+				self.accounts, 119, "BANK-4713-VORAUS", posting_date=key_date
+			)
+			invoice = create_unpaid_invoice(self.accounts, "Vorauszahlung GDPdU", posting_date=invoice_date)
+			reconcile(invoice, payment)
+
+			# At the key date only the payment exists: it stands for itself.
+			files = self.read_package(build_package(COMPANY, key_date, key_date))
+			rows = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
+			self.assertNotIn(invoice, rows)
+			self.assertEqual(rows[payment]["OffenerBetrag"], "-119,00")
+			self.assertEqual(rows[payment]["Belegart"], "Payment Entry")
+
+			# Over the year the allocation settles the invoice.
+			files = self.read_package(self.build())
+			self.assertIsNone(self._open_amount(files, invoice))
+			self.assertIsNone(self._open_amount(files, payment))
 		finally:
 			remove_voucher("Payment Entry", payment)
 			remove_voucher("Sales Invoice", invoice)
@@ -941,14 +1001,17 @@ def create_cancelled_invoice(accounts: dict[str, str], remark: str = CANCELLED_I
 	return invoice.name
 
 
-def _invoice_values(accounts: dict[str, str], remark: str) -> dict:
-	"""Values of a one-line invoice of 100 + 19 % VAT for the test customer."""
+def _invoice_values(
+	accounts: dict[str, str], remark: str, rate: float = 100, posting_date: str | None = None
+) -> dict:
+	"""Values of a one-line invoice of ``rate`` + 19 % VAT for the test customer."""
 	return {
 		"doctype": "Sales Invoice",
 		"company": COMPANY,
 		"customer": CUSTOMER,
-		"posting_date": nowdate(),
-		"due_date": nowdate(),
+		"posting_date": posting_date or nowdate(),
+		"set_posting_time": 1,
+		"due_date": posting_date or nowdate(),
 		"currency": "EUR",
 		"conversion_rate": 1,
 		"selling_price_list": _price_list("selling"),
@@ -961,7 +1024,7 @@ def _invoice_values(accounts: dict[str, str], remark: str) -> dict:
 				"item_code": ITEM,
 				"qty": 1,
 				"uom": _uom(),
-				"rate": 100,
+				"rate": rate,
 				"income_account": accounts["8400"],
 				"cost_center": _cost_center(),
 			}
@@ -982,21 +1045,45 @@ RECONCILED_INVOICE_REMARK = "Nachträgliche Verrechnung GDPdU"
 RECONCILED_PAYMENT_REFERENCE = "BANK-4711-NACHTRAG"
 
 
-def create_unpaid_invoice(accounts: dict[str, str], remark: str) -> str:
-	"""A submitted invoice of 100 + 19 % without any payment."""
+def create_unpaid_invoice(
+	accounts: dict[str, str], remark: str, rate: float = 100, posting_date: str | None = None
+) -> str:
+	"""A submitted invoice of ``rate`` + 19 % without any payment."""
 	existing = frappe.db.get_value(
 		"Sales Invoice", {"company": COMPANY, "remarks": remark, "docstatus": 1}, "name"
 	)
 	if existing:
 		return existing
-	invoice = frappe.get_doc(_invoice_values(accounts, remark))
+	invoice = frappe.get_doc(_invoice_values(accounts, remark, rate, posting_date))
 	invoice.insert()
 	invoice.submit()
 	return invoice.name
 
 
-def create_unallocated_payment(accounts: dict[str, str], amount: float, reference_no: str) -> str:
+def create_unallocated_payment(
+	accounts: dict[str, str], amount: float, reference_no: str, posting_date: str | None = None
+) -> str:
 	"""A received payment of the customer that is not matched to any invoice yet."""
+	return _create_payment(accounts, amount, reference_no, posting_date, allocations={})
+
+
+def create_allocated_payment(
+	accounts: dict[str, str],
+	allocations: dict[str, float],
+	reference_no: str,
+	posting_date: str | None = None,
+) -> str:
+	"""A received payment matched to the given invoices (name -> allocated amount) on entry."""
+	return _create_payment(accounts, sum(allocations.values()), reference_no, posting_date, allocations)
+
+
+def _create_payment(
+	accounts: dict[str, str],
+	amount: float,
+	reference_no: str,
+	posting_date: str | None,
+	allocations: dict[str, float],
+) -> str:
 	existing = frappe.db.get_value(
 		"Payment Entry", {"company": COMPANY, "reference_no": reference_no, "docstatus": 1}, "name"
 	)
@@ -1007,7 +1094,7 @@ def create_unallocated_payment(accounts: dict[str, str], amount: float, referenc
 			"doctype": "Payment Entry",
 			"payment_type": "Receive",
 			"company": COMPANY,
-			"posting_date": nowdate(),
+			"posting_date": posting_date or nowdate(),
 			"party_type": "Customer",
 			"party": CUSTOMER,
 			"paid_from": accounts["1400"],
@@ -1015,7 +1102,15 @@ def create_unallocated_payment(accounts: dict[str, str], amount: float, referenc
 			"paid_amount": amount,
 			"received_amount": amount,
 			"reference_no": reference_no,
-			"reference_date": nowdate(),
+			"reference_date": posting_date or nowdate(),
+			"references": [
+				{
+					"reference_doctype": "Sales Invoice",
+					"reference_name": invoice,
+					"allocated_amount": allocated,
+				}
+				for invoice, allocated in allocations.items()
+			],
 		}
 	)
 	payment.insert()
@@ -1038,12 +1133,17 @@ def reconcile(invoice: str, payment: str) -> None:
 	pr.reconcile()
 
 
-def remove_voucher(doctype: str, name: str) -> None:
-	"""Cancel and delete a test voucher so the fixture counts of the other tests hold."""
+def remove_voucher(doctype: str, name: str | None) -> None:
+	"""Cancel a test voucher so the fixture counts of the other tests hold.
+
+	Cancelled, not deleted: deleting the newest voucher reverts the naming series, and
+	the next voucher of that name would inherit the orphaned ledger rows.
+	"""
+	if not name:
+		return
 	doc = frappe.get_doc(doctype, name)
 	if doc.docstatus == 1:
 		doc.cancel()
-	frappe.delete_doc(doctype, name, force=True)
 
 
 def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | None = None) -> None:
@@ -1059,12 +1159,14 @@ def set_cancellation_time(voucher_no: str, timestamp: str, posting_date: str | N
 		WHERE voucher_no = %(voucher_no)s AND remarks LIKE 'On cancellation of %%'""",
 		params,
 	)
-	# The payment ledger keeps the voucher's remark; for a sales invoice the mirrored
-	# rows are the credit rows.
+	# The payment ledger keeps the voucher's remark. Receivable rows of an invoice are
+	# positive, of a received payment negative; the mirrored rows carry the opposite sign.
+	voucher_type = frappe.db.get_value("Payment Ledger Entry", {"voucher_no": voucher_no}, "voucher_type")
+	mirrored_sign = ">" if voucher_type == "Payment Entry" else "<"
 	frappe.db.sql(
-		"""UPDATE `tabPayment Ledger Entry` SET creation = %(timestamp)s,
+		f"""UPDATE `tabPayment Ledger Entry` SET creation = %(timestamp)s,
 			posting_date = COALESCE(%(posting_date)s, posting_date)
-		WHERE voucher_no = %(voucher_no)s AND amount < 0""",
+		WHERE voucher_no = %(voucher_no)s AND amount {mirrored_sign} 0""",
 		params,
 	)
 

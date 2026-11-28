@@ -300,8 +300,10 @@ Prüferfrage „welche Zahlung tilgt welche Rechnung".
 
 Offene Posten **zum Stichtag „bis"**, aus dem Zahlungs-Hauptbuch gerechnet (`Payment
 Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je Partei,
-Beleg (`against_voucher_no`) und Konto über alle Zeilen mit `posting_date <= bis`, zum
-Stichtag gebucht (Stichtagsprinzip, dort über `delinked` statt `is_cancelled`),
+Beleg und Konto über alle Zeilen mit `posting_date <= bis`, zum Stichtag gebucht
+(Stichtagsprinzip, dort über `delinked` statt `is_cancelled`; die Gegenbuchungen tragen
+im Zahlungs-Hauptbuch den Belegtext und werden je Zuordnung als die spätere Zeile mit
+umgekehrtem Vorzeichen erkannt),
 maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
 Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.
@@ -315,12 +317,19 @@ Buchungsdatum der Zahlung, unabhängig davon, wann verrechnet wurde — wie in d
 ERPNext-Berichten „Accounts Receivable/Payable“ zu einem Stichtag und wie in
 `zahlungszuordnungen.csv`; der Saldo je Partei ist davon unberührt.
 
+**Beleg** ist `against_voucher_no` (Zahlung/Gutschrift → Rechnung, sonst der Beleg selbst),
+aber nur, wenn die Zielrechnung zum Stichtagsbestand gehört: eigene Zeile derselben
+Partei, desselben Kontos und Finanzbuchs mit `posting_date <= bis`, zum Stichtag nicht
+storniert. Eine Vorauszahlung, die erst später einer nach dem Stichtag gebuchten Rechnung
+zugeordnet wurde, steht unter ihrer eigenen Zahlungsnummer und Belegart — wie in den
+ERPNext-Berichten Accounts Receivable/Payable.
+
 | Spalte | Typ | Quelle | Bemerkung |
 |---|---|---|---|
 | Partei | AlphaNumeric, PK, FK→Debitoren/Kreditoren | `party` | |
-| Beleg | AlphaNumeric, PK | `against_voucher_no` | Zahlung/Gutschrift → Rechnung, sonst der Beleg selbst |
+| Beleg | AlphaNumeric, PK | `against_voucher_no`, sonst `voucher_no` | Zielrechnung nur, wenn sie zum Stichtagsbestand gehört |
 | Konto | AlphaNumeric, PK, FK→Kontenplan | `account` | |
-| Belegart | AlphaNumeric | `against_voucher_type` | |
+| Belegart | AlphaNumeric | `against_voucher_type`, sonst `voucher_type` | |
 | Belegdatum | Date | frühestes `posting_date` der Gruppe | |
 | OffenerBetrag | Numeric(2) | Σ `amount` | positiv = offen |
 | Waehrung | AlphaNumeric | Firmenwährung | |
