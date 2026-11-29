@@ -300,18 +300,37 @@ Prüferfrage „welche Zahlung tilgt welche Rechnung".
 
 Offene Posten **zum Stichtag „bis"**, aus dem Zahlungs-Hauptbuch gerechnet (`Payment
 Ledger Entry`, nicht aus dem tagesaktuellen Saldo der Belege): Summe `amount` je Partei,
-Beleg und Konto über alle Zeilen mit `posting_date <= bis`, zum Stichtag gebucht
-(Stichtagsprinzip, dort über `delinked` statt `is_cancelled`; die Gegenbuchungen tragen
-im Zahlungs-Hauptbuch den Belegtext und kein eigenes Kennzeichen, und die Stornoschleife
-von ERPNext entkoppelt Zeile für Zeile, wobei sie auch das `modified` bereits eingefügter
-Gegenbuchungen erneut setzt — erkannt werden sie an der Reihenfolge der Anlage: alle
-Originalzeilen entstehen vor der ersten Gegenbuchung und jede wird genau einmal gespiegelt,
-also ist von den entkoppelten Zeilen eines Belegs die nach `creation` frühere Hälfte
-Original, die spätere Hälfte Gegenbuchung. Das gilt unabhängig von den
-Buchungsmerkmalen, auch für identische Zeilen bei abgeschalteter Zusammenführung („Merge
-Similar Account Heads“) oder für Zeilen, die sich nur in einer benutzerdefinierten
-Buchhaltungsdimension unterscheiden),
-maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
+Beleg und Konto über **alle** Zeilen mit `posting_date <= bis` — auch die entkoppelten
+(`delinked`) Zeilen stornierter Belege samt ihren Gegenbuchungen, die sich gegenseitig
+aufheben —, **zuzüglich** der Rückgängigmachung jeder Gegenbuchung, die erst nach dem
+Stichtag entstanden ist (Stichtagsprinzip je Storno-Ereignis). Erkannt werden diese an
+den Stornozeilen des Hauptbuchs (`GL Entry` mit `is_cancelled = 1` und Belegtext „On
+cancellation of“, `DATE(creation) > bis`): Zu jeder Gegenbuchung des Zahlungs-Hauptbuchs
+schreibt ERPNext in derselben Transaktion eine Hauptbuch-Stornozeile mit demselben Konto,
+derselben Partei und demselben Betrag; sie wird mit umgekehrtem Vorzeichen addiert. Die
+Gegenbuchungen des Zahlungs-Hauptbuchs selbst tragen kein Kennzeichen und sind von den
+Originalen weder an Merkmalen noch an Anzahl, Betrag oder Reihenfolge zu unterscheiden
+(Zusammenführung beim Buchen, aber nicht beim Storno; Teilentkopplung von Anzahlungen),
+deshalb werden sie nicht erraten. Der Zielbeleg stammt aus der Hauptbuch-Stornozeile; hat
+ERPNext ihn dort geleert (Referenz entfernt: Rechnung storniert oder Zuordnung gelöst),
+aus der zugehörigen Zeile des Zahlungs-Hauptbuchs (gleiches Konto, gleiche Partei,
+gleicher Betrag und gleiche Zeilenkennung `voucher_detail_no` — die Referenzzeile der
+Zahlung bei Anzahlungszuordnungen, die Buchungszeile beim Journalbeleg; ERPNext leert sie
+nicht —, zuletzt vor der Stornozeile angelegt). Mehrere Zuordnungen einer Zahlung auf
+denselben Beleg sind eigene Referenzzeilen mit eigener Kennung und eigenen
+Hauptbuchzeilen; eine Teilentkopplung storniert nur die Zeilen ihrer Kennung. Im
+unveränderlichen Hauptbuch
+(v16) sind die Gegenbuchungen lebende Zeilen mit dem Stornodatum als Buchungsdatum und
+brauchen keine Korrektur.
+
+Jede Zuordnung und jede Rückgängigmachung zählt damit ab dem Zeitpunkt, zu dem sie gebucht
+wurde: Wird eine Anzahlung auf separatem Anzahlungskonto erst Rechnung A zugeordnet, die
+Zuordnung nach dem Stichtag gelöst und die Zahlung später storniert, so gilt zum Stichtag
+die Zuordnung zu A (Lösung erst danach), zu einem Stichtag zwischen Lösung und Storno
+die aktuelle Zuordnung, danach keine. Der Storno des Belegs ist die letzte Stornozeile
+(`MAX(creation)`), nicht die erste.
+
+Maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
 Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.
 

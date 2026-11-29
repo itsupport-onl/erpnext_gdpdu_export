@@ -41,6 +41,19 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Vierte Nachprüfung zu den offenen Posten: Die Hälftenregel setzte gleich viele
+  Originale wie Gegenbuchungen voraus; beim Buchen zusammengeführte Zeilen (40/79 → eine
+  Zeile −119) werden beim Journalstorno aber einzeln gespiegelt, und bei Anzahlungen auf
+  separatem Konto bleiben Zuordnung, Teilentkopplung, neue Zuordnung und Vollstorno unter
+  demselben Beleg. Die offenen Posten summieren jetzt alle Zeilen des Zahlungs-Hauptbuchs
+  und machen jede Gegenbuchung rückgängig, deren Hauptbuch-Stornozeile erst nach dem
+  Stichtag entstand (Stichtagsprinzip je Storno-Ereignis); Gegenbuchungen werden nicht
+  mehr erraten. Hat ERPNext den Zielbeleg der Stornozeile geleert, liefert ihn die
+  zugehörige Zeile des Zahlungs-Hauptbuchs (Konto, Partei, Betrag, Zeilenkennung
+  `voucher_detail_no`). Der Storno eines Belegs ist die letzte Stornozeile, nicht die erste
+  (`cancelled_after_key_date`). Regressionen: zusammengeführte Ausgleichsbuchung 40/79
+  mit Storno nach dem Stichtag; Anzahlung erst Rechnung A zugeordnet, gelöst, Rechnung B
+  zugeordnet, storniert – drei Stichtage. Regel in SPEC.md, Stufe 2.
 - Dritte Nachprüfung zu den offenen Posten: Die Stornoerkennung verglich Original und
   Gegenbuchung anhand von Buchungsmerkmalen und konnte bei identischen Zeilen (abgeschaltete
   Zusammenführung „Merge Similar Account Heads“) oder bei Zeilen, die sich nur in einer

@@ -35,11 +35,14 @@ def cancelled_after_key_date(voucher_type: str, voucher_no: str) -> str:
 	"On cancellation of" and their ``creation`` records when that happened, so the
 	predicate reads neither ``is_cancelled`` nor ``posting_date``. The export shows the
 	books as they stood at the key date: a voucher cancelled afterwards was booked then.
-	Without mirrored rows the predicate is NULL, i.e. false, and a cancelled voucher stays
-	hidden. The query's params must carry ``to_date``.
+	The latest mirrored row dates the cancellation of the document: a payment booked on
+	a separate advance account gets mirrored rows each time an allocation is unlinked
+	while the document itself stays submitted, and only the last reversal is its
+	cancellation. Without mirrored rows the predicate is NULL, i.e. false, and a cancelled
+	voucher stays hidden. The query's params must carry ``to_date``.
 	"""
 	return f"""(
-			SELECT DATE(MIN(rev.creation)) FROM `tabGL Entry` rev
+			SELECT DATE(MAX(rev.creation)) FROM `tabGL Entry` rev
 			WHERE rev.voucher_type = {voucher_type} AND rev.voucher_no = {voucher_no}
 				AND rev.remarks LIKE '{REVERSAL_REMARK}'
 		) > %(to_date)s"""
