@@ -17,12 +17,15 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
+import frappe.model.meta
+import frappe.utils.data
+from frappe.model.meta import get_field_precision
 from frappe.utils import flt, now_datetime, nowdate
 
 from erpnext_gdpdu_export.gdpdu.dtd import get_dtd, validate_index_xml
 from erpnext_gdpdu_export.gdpdu.extractors import ExtractionContext, journal, taxes
 from erpnext_gdpdu_export.gdpdu.extractors import assets as asset_extractor
-from erpnext_gdpdu_export.gdpdu.extractors.open_items import UNRESOLVED_SUFFIX
+from erpnext_gdpdu_export.gdpdu.extractors.open_items import UNRESOLVED_SUFFIX, currency_precision
 from erpnext_gdpdu_export.gdpdu.index_xml import INDEX_FILE_NAME
 from erpnext_gdpdu_export.gdpdu.package import PROTOCOL_FILE_NAME, README_FILE_NAME, build_package
 from erpnext_gdpdu_export.gdpdu.protocol import Protocol
@@ -876,6 +879,37 @@ class TestGDPdUExport(AppTestCase):
 			remove_voucher("Journal Entry", journal_entry)
 			remove_voucher("Sales Invoice", invoice)
 			frappe.db.commit()
+
+	def test_currency_precision_is_the_one_the_site_rounds_with(self):
+		"""Follow-up: the open items round as Frappe rounds ``GL Entry`` amounts.
+
+		``cint(...) or DEFAULT_ACCURACY`` turned an explicit ``0`` (whole currency units)
+		into ``2`` and ignored the number format when nothing is set, so an old remainder
+		of 0,40 stayed an open item although the site rounds it away. Whether Frappe keeps
+		an explicit ``0`` depends on its release, not on its major version: v15 and v16 up
+		to 16.49 read it as unset (``cint(...)`` falsy), 16.50.0 and later keep it
+		(frappe/frappe#42083). The expectation follows the Frappe installed, probed by the
+		helper that fix introduced, so the test states the site's behaviour either way.
+		"""
+		field = frappe.get_meta("GL Entry").get_field("debit")
+		currency = frappe.get_cached_value("Company", COMPANY, "default_currency")
+		for setting in (0, "", 3):
+			with self.subTest(setting=setting), currency_precision_setting(setting):
+				self.assertEqual(currency_precision(COMPANY), get_field_precision(field, currency=currency))
+		with currency_precision_setting(3):
+			self.assertEqual(currency_precision(COMPANY), 3)
+
+		keeps_explicit_zero = hasattr(frappe.utils.data, "get_currency_precision")
+
+		def number_format_decimals(decimals: int):
+			if hasattr(frappe.model.meta, "get_precision_from_currency_format"):
+				return patch("frappe.model.meta.get_precision_from_currency_format", return_value=decimals)
+			return patch("frappe.utils.get_number_format_info", return_value=(",", ".", decimals))
+
+		with currency_precision_setting(""), number_format_decimals(0):
+			self.assertEqual(currency_precision(COMPANY), 0)
+		with currency_precision_setting(0), number_format_decimals(2):
+			self.assertEqual(currency_precision(COMPANY), 0 if keeps_explicit_zero else 2)
 
 	def test_unresolved_reversals_of_both_signs_keep_marker_and_warning(self):
 		"""Follow-up: unresolved reversals that net to zero are still marked and reported.
@@ -1785,7 +1819,7 @@ def date_reversal_rows(voucher_no: str, since, timestamp: str, until=None) -> No
 
 
 @contextmanager
-def currency_precision_setting(decimals: int):
+def currency_precision_setting(decimals: int | str):
 	"""Temporarily set the site's currency precision (System Settings and its default)."""
 	previous_setting = frappe.db.get_single_value("System Settings", "currency_precision")
 	previous_default = frappe.db.get_default("currency_precision")

@@ -41,6 +41,15 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Siebte Nachprüfung zu den offenen Posten: Die Währungsgenauigkeit, auf die der Saldo
+  gerundet wird, ermittelt jetzt Frappe selbst für `GL Entry.debit`, wie das Hauptbuch von
+  ERPNext. Bisher wurde eine ausdrückliche `0` zu `2`, und ohne Einstellung galten fest zwei
+  Stellen statt der Stellen des Zahlenformats; nach einer Umstellung auf ganze
+  Währungseinheiten konnte ein alter Rest von 0,40 weiter als offener Posten erscheinen.
+  Frappe v15 und v16 bis 16.49 lesen die `0` selbst als nicht gesetzt, erst 16.50.0
+  behält sie (frappe/frappe#42083); der Export folgt der installierten Version, und der
+  Regressionstest leitet seine Erwartung aus ihr ab statt aus der Hauptversion. Die
+  CSV-Genauigkeit von zwei Stellen bleibt die dokumentierte Formatgrenze.
 - Sechste Nachprüfung zu den offenen Posten: (1) Die Rückrechnung der Stornozeilen
   verwendete den auf zwei Stellen gerundeten Betrag; bei drei Währungsnachkommastellen
   blieb nach Ausgleich 40,006 + 79,006 gegen 119,012 und Storno jenseits des Stichtags

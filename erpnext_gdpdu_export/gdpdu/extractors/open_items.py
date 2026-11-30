@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import frappe
+from frappe.model.meta import get_field_precision
 from frappe.utils import cint
 
 from ..schema import DEFAULT_ACCURACY
@@ -237,9 +238,20 @@ _OPEN_ITEMS = f"""
 """
 
 
-def currency_precision() -> int:
-	"""Decimals of the site's currency amounts (System Settings), as ERPNext rounds them."""
-	return cint(frappe.db.get_default("currency_precision")) or DEFAULT_ACCURACY
+def currency_precision(company: str | None = None) -> int:
+	"""Decimals ERPNext rounds the ledger amounts of a company to.
+
+	Frappe resolves the precision itself, for ``GL Entry.debit`` as ERPNext's general
+	ledger does: the currency precision of the System Settings, else the decimals of the
+	number format (v16: of the company currency, where the site takes the format from
+	the currency). An explicit ``0`` is kept wherever Frappe keeps it (16.50.0 and
+	later, frappe/frappe#42083); v15 and earlier v16 releases treat it as unset. Asking
+	Frappe keeps the open items in step with what the site books, release by release.
+	"""
+	currency = frappe.get_cached_value("Company", company, "default_currency") if company else None
+	field = frappe.get_meta("GL Entry").get_field("debit")
+	precision = get_field_precision(field, currency=currency) if field else None
+	return DEFAULT_ACCURACY if precision is None else cint(precision)
 
 
 def get_open_items(ctx: ExtractionContext, party_type: str) -> list:
@@ -255,7 +267,7 @@ def get_open_items(ctx: ExtractionContext, party_type: str) -> list:
 			"finance_book": ctx.finance_book,
 			"party_type": party_type,
 			"account_type": _ACCOUNT_TYPES[party_type],
-			"precision": currency_precision(),
+			"precision": currency_precision(ctx.company),
 		}
 		ctx.cache[cache_key] = frappe.db.sql(_OPEN_ITEMS, params, as_dict=True)
 		for unresolved in frappe.db.sql(_UNRESOLVED_REVERSALS, params, as_dict=True):

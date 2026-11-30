@@ -346,8 +346,12 @@ ungeklärten Stornozeilen selbst, nicht aus den verbleibenden offenen Posten) �
 gilt insoweit nicht als vollständig zugeordnet. Die Stornozeilen werden mit ihrem
 gebuchten, ungerundeten Betrag zurückgerechnet (Zeilen werden beim Abgleich auf sechs
 Stellen verglichen); erst der fertige Saldo wird gerundet, auf die Währungsgenauigkeit der
-Site (`currency_precision` der Systemeinstellungen, sonst zwei Stellen), sodass Ausgleiche
-wie 40,006 + 79,006 gegen 119,012 exakt aufgehen. Mehrere Zuordnungen einer Zahlung auf denselben Beleg sind eigene
+Site (von Frappe selbst für `GL Entry.debit` ermittelt, wie im Hauptbuch von ERPNext:
+`currency_precision` der Systemeinstellungen, sonst die Stellen des Zahlenformats; eine
+ausdrückliche `0` gilt ab Frappe 16.50.0 (frappe/frappe#42083), v15 und frühere
+v16-Releases lesen sie als nicht gesetzt — der Export folgt darin der installierten
+Frappe-Version, ohne eigene Versionsweiche), sodass Ausgleiche wie 40,006 + 79,006 gegen
+119,012 exakt aufgehen. Mehrere Zuordnungen einer Zahlung auf denselben Beleg sind eigene
 Referenzzeilen mit eigener Kennung und eigenen Hauptbuchzeilen; eine Teilentkopplung
 storniert nur die Zeilen ihrer Kennung. Im unveränderlichen Hauptbuch (v16) sind die
 Gegenbuchungen lebende Zeilen mit dem Stornodatum als Buchungsdatum und brauchen keine
