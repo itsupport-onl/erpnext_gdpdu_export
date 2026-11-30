@@ -14,7 +14,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import frappe
+from frappe.utils import cint
 
+from ..schema import DEFAULT_ACCURACY
 from .base import REVERSAL_REMARK, ExtractionContext, cancelled_after_key_date
 
 CUSTOMER = "Customer"
@@ -50,9 +52,15 @@ _LEDGER_ROWS = """
 #: no longer records are listed (see :data:`_TWINS`).
 UNRESOLVED_SUFFIX = " (Zuordnung ungeklärt)"
 
-#: The GL rows of one reversal, as they stand in ``gle``: the signed ledger amount.
-_GL_LEDGER_AMOUNT = """ROUND(CASE WHEN acc.account_type = 'Receivable'
-				THEN gle.debit - gle.credit ELSE gle.credit - gle.debit END, 2)"""
+#: The signed ledger amount of the GL row ``gle``, unrounded: ERPNext's ledger ``amount``
+#: is debit − credit for receivables and credit − debit for payables.
+_GL_LEDGER_AMOUNT = """(CASE WHEN acc.account_type = 'Receivable'
+				THEN gle.debit - gle.credit ELSE gle.credit - gle.debit END)"""
+
+#: Decimals at which two ledger amounts count as equal when rows are matched: finer than
+#: any currency, coarser than the noise of a decimal column. Balances are rounded at the
+#: currency precision of the site only once they are summed (see :data:`_OPEN_ITEMS`).
+_MATCH_DECIMALS = 6
 
 
 def _twins(select: str) -> str:
@@ -61,34 +69,48 @@ def _twins(select: str) -> str:
 	ERPNext blanks ``against_voucher`` of GL rows when a reference is removed (an invoice
 	cancelled, an allocation unlinked) but leaves the delinked ledger rows alone, so the
 	ledger rows of the same voucher, account, party, line (``voucher_detail_no``: the
-	reference row of a payment's advance allocation, the account row of a journal entry;
-	blank for the party rows of a classic payment) and amount still name the document.
-	Each GL mirrored row has exactly one twin, so documents that a GL mirrored row of the
-	same group still names are taken: of a classic payment settling two invoices with equal
-	amounts, cancelled and then stripped of one invoice, the invoice still named belongs to
-	the row still naming it. What remains names the document when it is one; several
-	remaining documents (both invoices stripped) cannot be told apart. Written as
-	correlated subqueries on purpose: joined as a grouped derived table, MariaDB 10.6
-	evaluated the grouping per outer row and resolved the inner GL rows to the outer one.
+	reference row of a payment's advance allocation; blank for the party rows of a classic
+	payment and for journal entries, whose rows carry only ``reference_detail_no``) and
+	amount still name the document. Each GL row of the voucher, original or mirrored, has
+	exactly one such ledger twin, so of the ledger rows naming one document as many are
+	taken as GL rows of the group still name it: of a classic payment settling two invoices
+	with equal amounts, cancelled and then stripped of one invoice, the invoice still named
+	belongs to the row still naming it. What remains names the document when it is one;
+	several remaining documents (both invoices stripped; a journal entry settling invoices
+	against credit notes of equal amounts, stripped of all of them) cannot be told apart.
+	Written as correlated subqueries on purpose: joined as a grouped derived table, MariaDB
+	10.6 evaluated the grouping per outer row and resolved the inner GL rows to the outer
+	one.
 	"""
 	return f"""(
 				SELECT {select} FROM `tabPayment Ledger Entry` ledger
 				WHERE ledger.voucher_type = gle.voucher_type AND ledger.voucher_no = gle.voucher_no
 					AND ledger.account = gle.account AND ledger.party = gle.party
 					AND IFNULL(ledger.voucher_detail_no, '') = IFNULL(gle.voucher_detail_no, '')
-					AND ROUND(ledger.amount, 2) = {_GL_LEDGER_AMOUNT}
-					AND NOT EXISTS (
-						SELECT 1 FROM `tabGL Entry` named
+					AND ROUND(ledger.amount, {_MATCH_DECIMALS})
+						= ROUND({_GL_LEDGER_AMOUNT}, {_MATCH_DECIMALS})
+					AND (
+						SELECT COUNT(*) FROM `tabPayment Ledger Entry` same_target
+						WHERE same_target.voucher_type = ledger.voucher_type
+							AND same_target.voucher_no = ledger.voucher_no
+							AND same_target.account = ledger.account AND same_target.party = ledger.party
+							AND IFNULL(same_target.voucher_detail_no, '')
+								= IFNULL(ledger.voucher_detail_no, '')
+							AND ROUND(same_target.amount, {_MATCH_DECIMALS})
+								= ROUND(ledger.amount, {_MATCH_DECIMALS})
+							AND same_target.against_voucher_type = ledger.against_voucher_type
+							AND same_target.against_voucher_no = ledger.against_voucher_no
+					) > (
+						SELECT COUNT(*) FROM `tabGL Entry` named
 						WHERE named.voucher_type = ledger.voucher_type
 							AND named.voucher_no = ledger.voucher_no
 							AND named.account = ledger.account AND named.party = ledger.party
 							AND IFNULL(named.voucher_detail_no, '') = IFNULL(ledger.voucher_detail_no, '')
-							AND named.is_cancelled = 1 AND named.remarks LIKE '{REVERSAL_REMARK}'
+							AND ROUND(CASE WHEN ledger.account_type = 'Receivable'
+								THEN named.debit - named.credit ELSE named.credit - named.debit END,
+								{_MATCH_DECIMALS}) = ROUND(ledger.amount, {_MATCH_DECIMALS})
 							AND named.against_voucher_type = ledger.against_voucher_type
 							AND named.against_voucher = ledger.against_voucher_no
-							AND ROUND(CASE WHEN ledger.account_type = 'Receivable'
-								THEN named.debit - named.credit ELSE named.credit - named.debit END, 2)
-								= ROUND(ledger.amount, 2)
 					)
 			)"""
 
@@ -99,22 +121,24 @@ def _twins(select: str) -> str:
 #: same reversed rows (same account, party and amount; ``amount`` is signed per account type
 #: like ERPNext's ledger), and GL rows are the only rows that mark a reversal ("On
 #: cancellation of"), so each reversal counts from the moment it was booked, whatever
-#: cancelled it: the document, or the unlinking of one allocation of an advance. The settled
-#: document comes from the GL row, or from its ledger twins where ERPNext blanked it
-#: (:func:`_twins`); where the twins name several documents the reversal is listed under
-#: the voucher itself with :data:`UNRESOLVED_SUFFIX` and ``unresolved = 1``, which the
-#: export reports as a warning.
+#: cancelled it: the document, or the unlinking of one allocation of an advance. The amount
+#: is taken as booked, unrounded, so that legs of 40,006 and 79,006 undo an invoice of
+#: 119,012 exactly. The settled document comes from the GL row, or from its ledger twins
+#: where ERPNext blanked it (:func:`_twins`); where the twins do not name exactly one
+#: document the reversal is listed under the voucher itself with
+#: :data:`UNRESOLVED_SUFFIX` and ``unresolved = 1``, which the export reports as a warning
+#: whatever the balance (:data:`_UNRESOLVED_REVERSALS`).
 _UNDONE_REVERSALS = f"""
 		SELECT
 			rev.party, rev.account, rev.posting_date, rev.amount, rev.voucher_type, rev.voucher_no,
-			CASE WHEN rev.targets > 1 THEN rev.voucher_type
+			CASE WHEN rev.targets <> 1 THEN rev.voucher_type
 				ELSE COALESCE(rev.against_voucher_type, rev.twin_type, rev.voucher_type) END
 				AS against_voucher_type,
-			CASE WHEN rev.targets > 1 THEN CONCAT(rev.voucher_no, '{UNRESOLVED_SUFFIX}')
+			CASE WHEN rev.targets <> 1 THEN CONCAT(rev.voucher_no, '{UNRESOLVED_SUFFIX}')
 				ELSE COALESCE(rev.against_voucher_no, rev.twin_no, rev.voucher_no) END
 				AS against_voucher_no,
 			rev.company,
-			CASE WHEN rev.targets > 1 THEN 1 ELSE 0 END AS unresolved
+			CASE WHEN rev.targets <> 1 THEN 1 ELSE 0 END AS unresolved
 		FROM (
 			SELECT
 				gle.party, gle.account, gle.posting_date, -{_GL_LEDGER_AMOUNT} AS amount,
@@ -140,6 +164,17 @@ _UNDONE_REVERSALS = f"""
 				AND IFNULL(gle.party, '') != ''
 				AND acc.account_type = %(account_type)s
 		) rev
+"""
+
+#: The reversals whose settled document could not be told, by voucher: the warning is
+#: derived from these rows, not from the open items that remain, because corrections of
+#: both signs (invoices against credit notes) net to zero and leave no open item behind.
+_UNRESOLVED_REVERSALS = f"""
+	SELECT rev.against_voucher_no AS marker, COUNT(*) AS rows_count
+	FROM ({_UNDONE_REVERSALS}) rev
+	WHERE rev.unresolved = 1
+	GROUP BY rev.against_voucher_no
+	ORDER BY rev.against_voucher_no
 """
 
 #: The settled document is part of the stock at the key date: its own ledger row (a
@@ -169,6 +204,9 @@ _TARGET_IN_STOCK = f"""EXISTS (
 #: ``against_voucher_no`` is the settled document: a payment or credit note points to the
 #: invoice, everything else stands for itself. The inner query resolves the document per
 #: row (see :data:`_TARGET_IN_STOCK`), the outer one sums per party, document and account.
+#: Rows are summed unrounded and the balance is rounded once, at the currency precision of
+#: the site; a balance of zero is left out unless it carries unresolved reversals, whose
+#: marker stays visible whatever the balance.
 _OPEN_ITEMS = f"""
 	SELECT
 		row.party AS party,
@@ -194,27 +232,54 @@ _OPEN_ITEMS = f"""
 		) row
 	) row
 	GROUP BY row.party, row.open_voucher, row.account
-	HAVING ROUND(SUM(row.amount), 2) <> 0
+	HAVING ROUND(SUM(row.amount), %(precision)s) <> 0 OR MAX(row.unresolved) = 1
 	ORDER BY row.party, open_voucher
 """
 
 
+def currency_precision() -> int:
+	"""Decimals of the site's currency amounts (System Settings), as ERPNext rounds them."""
+	return cint(frappe.db.get_default("currency_precision")) or DEFAULT_ACCURACY
+
+
 def get_open_items(ctx: ExtractionContext, party_type: str) -> list:
-	"""Return the open items of one party type; cached because two tables need them."""
+	"""Return the open items of one party type; cached because two tables need them.
+
+	The first call also reports the reversals whose settled document could not be told.
+	"""
 	cache_key = ("open_items", party_type)
 	if cache_key not in ctx.cache:
-		ctx.cache[cache_key] = frappe.db.sql(
-			_OPEN_ITEMS,
-			{
-				"company": ctx.company,
-				"to_date": ctx.to_date,
-				"finance_book": ctx.finance_book,
-				"party_type": party_type,
-				"account_type": _ACCOUNT_TYPES[party_type],
-			},
-			as_dict=True,
-		)
+		params = {
+			"company": ctx.company,
+			"to_date": ctx.to_date,
+			"finance_book": ctx.finance_book,
+			"party_type": party_type,
+			"account_type": _ACCOUNT_TYPES[party_type],
+			"precision": currency_precision(),
+		}
+		ctx.cache[cache_key] = frappe.db.sql(_OPEN_ITEMS, params, as_dict=True)
+		for unresolved in frappe.db.sql(_UNRESOLVED_REVERSALS, params, as_dict=True):
+			_warn_unresolved(ctx, unresolved.marker)
 	return ctx.cache[cache_key]
+
+
+def _warn_unresolved(ctx: ExtractionContext, marker: str) -> None:
+	ctx.protocol.add_warning(
+		code="unresolved_allocation",
+		message=(
+			"Mindestens eine nach dem Stichtag stornierte Zahlungszuordnung lässt sich "
+			"keiner Rechnung mehr eindeutig zuordnen."
+		),
+		hint=(
+			"ERPNext hat die Rechnungsreferenz der Stornozeile beim Storno der Rechnung "
+			"geleert, und mehrere gleich hohe Zuordnungen kommen in Frage. Der Betrag "
+			f"steht unter dem Beleg mit dem Zusatz „{UNRESOLVED_SUFFIX.strip()}“, auch bei "
+			"einem Saldo von 0,00; der Saldo der Partei ist vollständig, die betroffenen "
+			"Rechnungen erscheinen einzeln als offen. Klären Sie die Zuordnung anhand der "
+			"Belege."
+		),
+		sample=marker,
+	)
 
 
 def get_parties_with_open_items(ctx: ExtractionContext, party_type: str) -> set[str]:
@@ -232,22 +297,6 @@ def iter_suppliers(ctx: ExtractionContext) -> Iterator[dict]:
 
 def _iter_rows(ctx: ExtractionContext, party_type: str) -> Iterator[dict]:
 	for row in get_open_items(ctx, party_type):
-		if row.unresolved:
-			ctx.protocol.add_warning(
-				code="unresolved_allocation",
-				message=(
-					"Mindestens eine nach dem Stichtag stornierte Zahlungszuordnung lässt sich "
-					"keiner Rechnung mehr eindeutig zuordnen."
-				),
-				hint=(
-					"ERPNext hat die Rechnungsreferenz der Stornozeile beim Storno der Rechnung "
-					"geleert, und mehrere gleich hohe Zuordnungen kommen in Frage. Der Betrag "
-					f"steht unter dem Zahlungsbeleg mit dem Zusatz „{UNRESOLVED_SUFFIX.strip()}“; "
-					"der Saldo der Partei ist vollständig, die betroffenen Rechnungen erscheinen "
-					"einzeln als offen. Klären Sie die Zuordnung anhand der Zahlungsbelege."
-				),
-				sample=row.open_voucher,
-			)
 		yield {
 			"Partei": row.party,
 			"Beleg": row.open_voucher,

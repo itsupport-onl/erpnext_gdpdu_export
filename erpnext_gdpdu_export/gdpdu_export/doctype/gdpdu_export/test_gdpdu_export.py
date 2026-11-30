@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
-from frappe.utils import now_datetime, nowdate
+from frappe.utils import flt, now_datetime, nowdate
 
 from erpnext_gdpdu_export.gdpdu.dtd import get_dtd, validate_index_xml
 from erpnext_gdpdu_export.gdpdu.extractors import ExtractionContext, journal, taxes
@@ -834,6 +834,105 @@ class TestGDPdUExport(AppTestCase):
 			remove_voucher("Sales Invoice", second)
 			frappe.db.commit()
 
+	def test_three_decimal_currency_settles_an_invoice_exactly(self):
+		"""Follow-up: reversals are undone with their booked amount, not a rounded one.
+
+		With three decimals an invoice of 119,012 is settled by legs of 40,006 and 79,006.
+		Undone after a cancellation beyond the key date with amounts rounded to two
+		decimals (40,01 + 79,01) the invoice showed −0,01 open. The journal is not
+		reconciled here: its CSV columns carry two decimals (schema accuracy), so the
+		rendered legs 40,01 + 79,01 differ from the rendered invoice 119,01 by a cent.
+		"""
+		next_year = f"{self.year + 1}-01-01"
+		invoice = journal_entry = None
+		try:
+			with currency_precision_setting(3):
+				doc = frappe.get_doc(
+					{
+						**_invoice_values(self.accounts, "Drei Nachkommastellen GDPdU", rate=100.01),
+						"disable_rounded_total": 1,
+					}
+				)
+				doc.insert()
+				doc.submit()
+				invoice = doc.name
+				self.assertEqual(flt(doc.outstanding_amount, 3), 119.012)
+				journal_entry = create_settling_journal_entry(
+					self.accounts, invoice, (40.006, 79.006), FINANCE_BOOK_DEFAULT
+				)
+				frappe.get_doc("Journal Entry", journal_entry).cancel()
+				set_cancellation_time(journal_entry, f"{next_year} 09:00:00", ledger_rows=False)
+
+				result = self.build()
+				rows = self.open_items(result)
+				self.assertNotIn(invoice, rows)
+				self.assertNotIn(journal_entry, rows)
+
+				rows = self.open_items(build_package(COMPANY, self.from_date, next_year))
+				self.assertEqual(rows[invoice]["OffenerBetrag"], "119,01")
+		finally:
+			if journal_entry:
+				set_cancellation_time(journal_entry, str(now_datetime()), ledger_rows=False)
+			remove_voucher("Journal Entry", journal_entry)
+			remove_voucher("Sales Invoice", invoice)
+			frappe.db.commit()
+
+	def test_unresolved_reversals_of_both_signs_keep_marker_and_warning(self):
+		"""Follow-up: unresolved reversals that net to zero are still marked and reported.
+
+		A journal entry settles two invoices against two standalone credit notes of equal
+		amounts. Cancelled after the key date together with all four documents, ERPNext
+		blanks every reference, and the four ledger twins of each blanked row name four
+		documents. The corrections of both signs net to zero under the marker; the marker
+		row stays, the warning comes from the unresolved rows, and the four documents are
+		open again each.
+		"""
+		next_year = self.year + 1
+		documents: list[str] = []
+		journal_entry = None
+		try:
+			with accounts_setting("unlink_payment_on_cancellation_of_invoice", 1):
+				invoices = [
+					create_unpaid_invoice(self.accounts, f"Gutschriftverrechnung GDPdU {n}") for n in (1, 2)
+				]
+				credit_notes = [
+					create_standalone_credit_note(self.accounts, f"Gutschrift GDPdU {n}") for n in (1, 2)
+				]
+				documents = [*invoices, *credit_notes]
+				journal_entry = create_journal_entry_settling_invoices_with_credit_notes(
+					self.accounts, invoices, credit_notes, 119
+				)
+				self.assertFalse(set(self.open_items(self.build())) & set(documents))
+
+				frappe.get_doc("Journal Entry", journal_entry).cancel()
+				set_cancellation_time(journal_entry, f"{next_year}-01-10 09:00:00", ledger_rows=False)
+				for hour, document in enumerate(documents, start=9):
+					frappe.get_doc("Sales Invoice", document).cancel()
+					set_cancellation_time(document, f"{next_year}-01-20 {hour:02d}:00:00", ledger_rows=False)
+
+				result = self.build()
+				rows = self.open_items(result)
+				for invoice in invoices:
+					self.assertEqual(rows[invoice]["OffenerBetrag"], "119,00")
+				for credit_note in credit_notes:
+					self.assertEqual(rows[credit_note]["OffenerBetrag"], "-119,00")
+				marker = f"{journal_entry}{UNRESOLVED_SUFFIX}"
+				self.assertEqual(rows[marker]["OffenerBetrag"], "0,00")
+				self.assertEqual(rows[marker]["Belegart"], "Journal Entry")
+				self.assertNotIn(journal_entry, rows)
+				warnings = {warning.code: warning for warning in result.protocol.warnings}
+				self.assertIn("unresolved_allocation", warnings)
+				self.assertIn(marker, warnings["unresolved_allocation"].samples)
+				self._assert_journal_matches_open_items(result, "1400")
+		finally:
+			for voucher in (journal_entry, *documents):
+				if voucher:
+					set_cancellation_time(voucher, str(now_datetime()), ledger_rows=False)
+			remove_voucher("Journal Entry", journal_entry)
+			for document in documents:
+				remove_voucher("Sales Invoice", document)
+			frappe.db.commit()
+
 	def open_items(self, result) -> dict[str, dict]:
 		"""The customer open items of a package, by document number."""
 		files = self.read_package(result)
@@ -1485,6 +1584,65 @@ def create_settling_journal_entry(
 	return entry.name
 
 
+def create_standalone_credit_note(accounts: dict[str, str], remark: str, rate: float = 100) -> str:
+	"""A submitted credit note of ``rate`` + 19 % that stands for itself (no invoice)."""
+	existing = frappe.db.get_value(
+		"Sales Invoice", {"company": COMPANY, "remarks": remark, "docstatus": 1}, "name"
+	)
+	if existing:
+		return existing
+	values = _invoice_values(accounts, remark, rate)
+	values["items"][0]["qty"] = -1
+	credit_note = frappe.get_doc({**values, "is_return": 1, "update_outstanding_for_self": 1})
+	credit_note.insert()
+	credit_note.submit()
+	return credit_note.name
+
+
+def create_journal_entry_settling_invoices_with_credit_notes(
+	accounts: dict[str, str], invoices: list[str], credit_notes: list[str], amount: float
+) -> str:
+	"""A journal entry crediting each invoice and debiting each credit note by ``amount``."""
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"voucher_type": "Journal Entry",
+			"company": COMPANY,
+			"posting_date": nowdate(),
+			"user_remark": "Verrechnung Gutschriften GDPdU",
+			"accounts": [
+				*(
+					{
+						"account": accounts["1400"],
+						"party_type": "Customer",
+						"party": CUSTOMER,
+						"credit_in_account_currency": amount,
+						"reference_type": "Sales Invoice",
+						"reference_name": invoice,
+						"cost_center": _cost_center(),
+					}
+					for invoice in invoices
+				),
+				*(
+					{
+						"account": accounts["1400"],
+						"party_type": "Customer",
+						"party": CUSTOMER,
+						"debit_in_account_currency": amount,
+						"reference_type": "Sales Invoice",
+						"reference_name": credit_note,
+						"cost_center": _cost_center(),
+					}
+					for credit_note in credit_notes
+				),
+			],
+		}
+	)
+	entry.insert()
+	entry.submit()
+	return entry.name
+
+
 def create_neutral_transfer(
 	accounts: dict[str, str], amount: float, legs: tuple[dict, dict], pairs: int = 1
 ) -> str:
@@ -1624,6 +1782,22 @@ def date_reversal_rows(voucher_no: str, since, timestamp: str, until=None) -> No
 			"timestamp": timestamp,
 		},
 	)
+
+
+@contextmanager
+def currency_precision_setting(decimals: int):
+	"""Temporarily set the site's currency precision (System Settings and its default)."""
+	previous_setting = frappe.db.get_single_value("System Settings", "currency_precision")
+	previous_default = frappe.db.get_default("currency_precision")
+	frappe.db.set_single_value("System Settings", "currency_precision", decimals)
+	frappe.db.set_default("currency_precision", decimals)
+	frappe.clear_cache()
+	try:
+		yield
+	finally:
+		frappe.db.set_single_value("System Settings", "currency_precision", previous_setting)
+		frappe.db.set_default("currency_precision", previous_default)
+		frappe.clear_cache()
 
 
 @contextmanager

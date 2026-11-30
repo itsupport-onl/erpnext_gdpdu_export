@@ -27,9 +27,13 @@ deren `creation`. Daraus folgt für alle Tabellen:
   Referenzzeile der Zahlung), der Rest beim Storno des Belegs. Jede Gegenbuchung trägt die
   Zeilenkennung der Zeile, die sie aufhebt; die früheste Gegenbuchung desselben Belegs mit
   derselben Kennung datiert den Storno der Zeile (eine beim Buchen zusammengeführte Zeile
-  trägt die Kennung ihres ersten Teils). Fehlt eine Gegenbuchung mit der Kennung, gilt der
-  Storno des Belegs (letzte Gegenbuchung). So stimmt der Journalsaldo eines
-  Personenkontos an jedem Stichtag mit der Summe seiner offenen Posten überein.
+  trägt die Kennung ihres ersten Teils; Journalbelege tragen nur `reference_detail_no`,
+  bei Rechnungsreferenzen leer, und werden stets als Ganzes storniert). Fehlt eine
+  Gegenbuchung mit der Kennung, gilt der Storno des Belegs (letzte Gegenbuchung). So
+  stimmt der Journalsaldo eines Personenkontos an jedem Stichtag mit der Summe seiner
+  offenen Posten überein — bei zwei Nachkommastellen; bei einer Währung mit drei
+  Nachkommastellen rendert das Journal jede Zeile auf zwei Stellen (Genauigkeit des
+  Schemas), sodass gerundete Zeilen um Cent von der gerundeten Summe abweichen können.
 - Ohne auffindbare Gegenbuchung bleibt ein als storniert markierter Beleg ausgeblendet.
 
 Mit dem unveränderlichen Hauptbuch von ERPNext v16 (*Accounts Settings → Enable Immutable
@@ -324,17 +328,26 @@ deshalb werden sie nicht erraten. Der Zielbeleg stammt aus der Hauptbuch-Stornoz
 ERPNext ihn dort geleert (Referenz entfernt: Rechnung storniert oder Zuordnung gelöst),
 aus der zugehörigen Zeile des Zahlungs-Hauptbuchs (gleiches Konto, gleiche Partei,
 gleicher Betrag und gleiche Zeilenkennung `voucher_detail_no` — die Referenzzeile der
-Zahlung bei Anzahlungszuordnungen, die Buchungszeile beim Journalbeleg; ERPNext leert sie
-nicht). Jede Hauptbuch-Stornozeile hat genau eine solche Zeile; Zielbelege, die eine
-andere Stornozeile derselben Gruppe noch nennt, sind vergeben (eine klassische Zahlung auf
-zwei gleich hohe Rechnungen, storniert und danach um eine Rechnung bereinigt: die noch
-genannte Rechnung gehört zur Zeile, die sie nennt, die geleerte Zeile zur stornierten
-Rechnung). Bleibt genau ein Zielbeleg, ist er es; bleiben mehrere (beide Rechnungen
-storniert), ist die Zuordnung aus ERPNext nicht mehr ableitbar: Die Stornozeile wird dann
-unter dem eigenen Beleg mit dem Zusatz „(Zuordnung ungeklärt)“ geführt, die betroffenen
-Rechnungen erscheinen einzeln als offen, der Parteisaldo bleibt vollständig, und das
-Protokoll warnt (`unresolved_allocation`) — der Export gilt insoweit nicht als vollständig
-zugeordnet. Mehrere Zuordnungen einer Zahlung auf denselben Beleg sind eigene
+Zahlung bei Anzahlungszuordnungen, leer bei klassischen Zahlungszeilen und bei
+Journalbelegen; ERPNext leert sie nicht). Jede Hauptbuchzeile des Belegs, Original wie
+Gegenbuchung, hat genau eine solche Zeile; von den Zeilen des Zahlungs-Hauptbuchs, die
+einen Zielbeleg nennen, sind so viele vergeben, wie Hauptbuchzeilen derselben Gruppe ihn
+noch nennen (eine klassische Zahlung auf zwei gleich hohe Rechnungen, storniert und danach
+um eine Rechnung bereinigt: die noch genannte Rechnung gehört zur Zeile, die sie nennt, die
+geleerte Zeile zur stornierten Rechnung). Bleibt genau ein Zielbeleg, ist er es; bleibt
+keiner oder bleiben mehrere (beide Rechnungen storniert; ein Journalbeleg, der Rechnungen
+gegen gleich hohe eigenständige Gutschriften verrechnet und mit allen vier Belegen
+storniert wird), ist die Zuordnung aus ERPNext nicht mehr ableitbar: Die Stornozeile wird
+dann unter dem eigenen Beleg mit dem Zusatz „(Zuordnung ungeklärt)“ geführt — diese Zeile
+bleibt auch bei einem Saldo von 0,00 stehen, etwa wenn sich Korrekturen beider Vorzeichen
+aufheben —, die betroffenen Rechnungen erscheinen einzeln als offen, der Parteisaldo
+bleibt vollständig, und das Protokoll warnt (`unresolved_allocation`, abgeleitet aus den
+ungeklärten Stornozeilen selbst, nicht aus den verbleibenden offenen Posten) — der Export
+gilt insoweit nicht als vollständig zugeordnet. Die Stornozeilen werden mit ihrem
+gebuchten, ungerundeten Betrag zurückgerechnet (Zeilen werden beim Abgleich auf sechs
+Stellen verglichen); erst der fertige Saldo wird gerundet, auf die Währungsgenauigkeit der
+Site (`currency_precision` der Systemeinstellungen, sonst zwei Stellen), sodass Ausgleiche
+wie 40,006 + 79,006 gegen 119,012 exakt aufgehen. Mehrere Zuordnungen einer Zahlung auf denselben Beleg sind eigene
 Referenzzeilen mit eigener Kennung und eigenen Hauptbuchzeilen; eine Teilentkopplung
 storniert nur die Zeilen ihrer Kennung. Im unveränderlichen Hauptbuch (v16) sind die
 Gegenbuchungen lebende Zeilen mit dem Stornodatum als Buchungsdatum und brauchen keine
@@ -360,7 +373,8 @@ Posten ab.
 
 Maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:
-Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen.
+Soll−Haben, Kreditoren: Haben−Soll), positiv ist offen. Zeilen mit Saldo 0,00 entfallen,
+außer sie tragen den Zusatz „(Zuordnung ungeklärt)“.
 
 Warum das Zahlungs-Hauptbuch und nicht `GL Entry`: Wird eine Zahlung erst nachträglich
 einer Rechnung zugeordnet (Payment Reconciliation), baut ERPNext nur das Zahlungs-Hauptbuch

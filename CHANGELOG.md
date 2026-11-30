@@ -41,6 +41,19 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Sechste Nachprüfung zu den offenen Posten: (1) Die Rückrechnung der Stornozeilen
+  verwendete den auf zwei Stellen gerundeten Betrag; bei drei Währungsnachkommastellen
+  blieb nach Ausgleich 40,006 + 79,006 gegen 119,012 und Storno jenseits des Stichtags
+  −0,01 offen. Stornozeilen werden jetzt ungerundet zurückgerechnet, der Saldo erst am Ende
+  auf die Währungsgenauigkeit der Site gerundet. (2) Ungeklärte Zuordnungen mit Nettosaldo
+  null (Journalbeleg verrechnet Rechnungen gegen gleich hohe Gutschriften, alles nach dem
+  Stichtag storniert) verschwanden mit Marker und Warnung im Nullsaldo-Filter. Die Warnung
+  wird jetzt aus den ungeklärten Stornozeilen abgeleitet, die Markerzeile bleibt auch bei
+  0,00 stehen; beim Ausschluss vergebener Zielbelege zählen alle Hauptbuchzeilen der Gruppe,
+  Originale wie Gegenbuchungen, je genannter Beleg. Regressionen: Rechnung über 119,012
+  mit drei Nachkommastellen; Journalbeleg mit Korrekturen beider Vorzeichen und
+  ungeklärtem Gesamtsaldo null. Korrektur in SPEC: Journalbelege tragen als Zeilenkennung
+  nur `reference_detail_no`, bei Rechnungsreferenzen leer.
 - Fünfte Nachprüfung zu den offenen Posten: (1) Journal und offene Posten widersprachen
   sich zwischen dem Lösen einer Anzahlungszuordnung und dem Storno der Zahlung, weil der
   Stichtagsfilter des Journals belegweise auf den späteren Vollstorno sah. Der Filter gilt
