@@ -21,6 +21,15 @@ deren `creation`. Daraus folgt für alle Tabellen:
   bleibt mit seinen ursprünglichen Buchungen im Journal, in den offenen Posten, bei den
   Geschäftspartnern mit Bewegung und auf Belegebene (Rechnungen, Zahlungen,
   Zahlungszuordnungen). Seine Gegenbuchungen gehören nicht in den Zeitraum.
+- Im Journal gilt das **je Buchungszeile**, nicht je Beleg: Eine Zahlung auf separatem
+  Anzahlungskonto wird in Teilen storniert — die Zeilen einer Zuordnung beim Lösen der
+  Zuordnung (ERPNext storniert dabei nur die Zeilen derselben `voucher_detail_no`, der
+  Referenzzeile der Zahlung), der Rest beim Storno des Belegs. Jede Gegenbuchung trägt die
+  Zeilenkennung der Zeile, die sie aufhebt; die früheste Gegenbuchung desselben Belegs mit
+  derselben Kennung datiert den Storno der Zeile (eine beim Buchen zusammengeführte Zeile
+  trägt die Kennung ihres ersten Teils). Fehlt eine Gegenbuchung mit der Kennung, gilt der
+  Storno des Belegs (letzte Gegenbuchung). So stimmt der Journalsaldo eines
+  Personenkontos an jedem Stichtag mit der Summe seiner offenen Posten überein.
 - Ohne auffindbare Gegenbuchung bleibt ein als storniert markierter Beleg ausgeblendet.
 
 Mit dem unveränderlichen Hauptbuch von ERPNext v16 (*Accounts Settings → Enable Immutable
@@ -316,12 +325,20 @@ ERPNext ihn dort geleert (Referenz entfernt: Rechnung storniert oder Zuordnung g
 aus der zugehörigen Zeile des Zahlungs-Hauptbuchs (gleiches Konto, gleiche Partei,
 gleicher Betrag und gleiche Zeilenkennung `voucher_detail_no` — die Referenzzeile der
 Zahlung bei Anzahlungszuordnungen, die Buchungszeile beim Journalbeleg; ERPNext leert sie
-nicht —, zuletzt vor der Stornozeile angelegt). Mehrere Zuordnungen einer Zahlung auf
-denselben Beleg sind eigene Referenzzeilen mit eigener Kennung und eigenen
-Hauptbuchzeilen; eine Teilentkopplung storniert nur die Zeilen ihrer Kennung. Im
-unveränderlichen Hauptbuch
-(v16) sind die Gegenbuchungen lebende Zeilen mit dem Stornodatum als Buchungsdatum und
-brauchen keine Korrektur.
+nicht). Jede Hauptbuch-Stornozeile hat genau eine solche Zeile; Zielbelege, die eine
+andere Stornozeile derselben Gruppe noch nennt, sind vergeben (eine klassische Zahlung auf
+zwei gleich hohe Rechnungen, storniert und danach um eine Rechnung bereinigt: die noch
+genannte Rechnung gehört zur Zeile, die sie nennt, die geleerte Zeile zur stornierten
+Rechnung). Bleibt genau ein Zielbeleg, ist er es; bleiben mehrere (beide Rechnungen
+storniert), ist die Zuordnung aus ERPNext nicht mehr ableitbar: Die Stornozeile wird dann
+unter dem eigenen Beleg mit dem Zusatz „(Zuordnung ungeklärt)“ geführt, die betroffenen
+Rechnungen erscheinen einzeln als offen, der Parteisaldo bleibt vollständig, und das
+Protokoll warnt (`unresolved_allocation`) — der Export gilt insoweit nicht als vollständig
+zugeordnet. Mehrere Zuordnungen einer Zahlung auf denselben Beleg sind eigene
+Referenzzeilen mit eigener Kennung und eigenen Hauptbuchzeilen; eine Teilentkopplung
+storniert nur die Zeilen ihrer Kennung. Im unveränderlichen Hauptbuch (v16) sind die
+Gegenbuchungen lebende Zeilen mit dem Stornodatum als Buchungsdatum und brauchen keine
+Korrektur.
 
 Jede Zuordnung und jede Rückgängigmachung zählt damit ab dem Zeitpunkt, zu dem sie gebucht
 wurde: Wird eine Anzahlung auf separatem Anzahlungskonto erst Rechnung A zugeordnet, die
@@ -329,6 +346,17 @@ Zuordnung nach dem Stichtag gelöst und die Zahlung später storniert, so gilt z
 die Zuordnung zu A (Lösung erst danach), zu einem Stichtag zwischen Lösung und Storno
 die aktuelle Zuordnung, danach keine. Der Storno des Belegs ist die letzte Stornozeile
 (`MAX(creation)`), nicht die erste.
+
+Das ist eine Datumsregel, kein chronologischer Kenntnisstand (Entscheidung Jan Kube,
+Option A): Maßgeblich sind Buchungs- bzw. Wirksamkeitsdatum einer Zuordnung — ERPNext
+erlaubt rückwirkende Wirksamkeitsdaten (`reconcile_effect_on`, `get_reconciliation_effect_date`)
+— und die Anlagezeit ihrer Aufhebung; überholte Zuordnungen werden nicht pauschal
+ausgeblendet. Überlappen so Zuordnung A und B rückwirkend, bevor ihre Aufhebungen zählen,
+weist das Anzahlungskonto zum Stichtag einen Sollsaldo in Höhe der Zahlung aus (im Test:
++119,00 auf 1495), und beide Rechnungen gelten als ausgeglichen. Der Test
+`test_advance_relinked_to_another_invoice_before_the_cancellation` beschreibt diese Regel
+und gleicht je Stichtag den Journalsaldo der Konten 1400 und 1495 mit der Summe der offenen
+Posten ab.
 
 Maßgebliches Finanzbuch, `party_type = Customer` bzw. `Supplier` und `account_type`
 `Receivable` bzw. `Payable`. ERPNext vorzeichnet `amount` je Kontotyp (Debitoren:

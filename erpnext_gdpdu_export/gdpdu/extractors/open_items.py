@@ -35,7 +35,7 @@ _LEDGER_ROWS = """
 		SELECT
 			ple.party, ple.account, ple.posting_date, ple.amount,
 			ple.voucher_type, ple.voucher_no, ple.against_voucher_type, ple.against_voucher_no,
-			ple.company
+			ple.company, 0 AS unresolved
 		FROM `tabPayment Ledger Entry` ple
 		WHERE ple.company = %(company)s
 			AND ple.docstatus = 1
@@ -46,6 +46,53 @@ _LEDGER_ROWS = """
 			AND ple.account_type = %(account_type)s
 """
 
+#: Suffix of the document number under which reversals whose settled document ERPNext
+#: no longer records are listed (see :data:`_TWINS`).
+UNRESOLVED_SUFFIX = " (Zuordnung ungeklärt)"
+
+#: The GL rows of one reversal, as they stand in ``gle``: the signed ledger amount.
+_GL_LEDGER_AMOUNT = """ROUND(CASE WHEN acc.account_type = 'Receivable'
+				THEN gle.debit - gle.credit ELSE gle.credit - gle.debit END, 2)"""
+
+
+def _twins(select: str) -> str:
+	"""Correlated subquery over the ledger twins of the GL mirrored row ``gle``.
+
+	ERPNext blanks ``against_voucher`` of GL rows when a reference is removed (an invoice
+	cancelled, an allocation unlinked) but leaves the delinked ledger rows alone, so the
+	ledger rows of the same voucher, account, party, line (``voucher_detail_no``: the
+	reference row of a payment's advance allocation, the account row of a journal entry;
+	blank for the party rows of a classic payment) and amount still name the document.
+	Each GL mirrored row has exactly one twin, so documents that a GL mirrored row of the
+	same group still names are taken: of a classic payment settling two invoices with equal
+	amounts, cancelled and then stripped of one invoice, the invoice still named belongs to
+	the row still naming it. What remains names the document when it is one; several
+	remaining documents (both invoices stripped) cannot be told apart. Written as
+	correlated subqueries on purpose: joined as a grouped derived table, MariaDB 10.6
+	evaluated the grouping per outer row and resolved the inner GL rows to the outer one.
+	"""
+	return f"""(
+				SELECT {select} FROM `tabPayment Ledger Entry` ledger
+				WHERE ledger.voucher_type = gle.voucher_type AND ledger.voucher_no = gle.voucher_no
+					AND ledger.account = gle.account AND ledger.party = gle.party
+					AND IFNULL(ledger.voucher_detail_no, '') = IFNULL(gle.voucher_detail_no, '')
+					AND ROUND(ledger.amount, 2) = {_GL_LEDGER_AMOUNT}
+					AND NOT EXISTS (
+						SELECT 1 FROM `tabGL Entry` named
+						WHERE named.voucher_type = ledger.voucher_type
+							AND named.voucher_no = ledger.voucher_no
+							AND named.account = ledger.account AND named.party = ledger.party
+							AND IFNULL(named.voucher_detail_no, '') = IFNULL(ledger.voucher_detail_no, '')
+							AND named.is_cancelled = 1 AND named.remarks LIKE '{REVERSAL_REMARK}'
+							AND named.against_voucher_type = ledger.against_voucher_type
+							AND named.against_voucher = ledger.against_voucher_no
+							AND ROUND(CASE WHEN ledger.account_type = 'Receivable'
+								THEN named.debit - named.credit ELSE named.credit - named.debit END, 2)
+								= ROUND(ledger.amount, 2)
+					)
+			)"""
+
+
 #: The GL mirrored rows of the classic ledger created after the key date, each as the
 #: negation of its ledger twin: a reversal that did not exist yet at the key date is undone
 #: again. Every mirrored ledger row has a GL twin written in the same transaction from the
@@ -53,43 +100,46 @@ _LEDGER_ROWS = """
 #: like ERPNext's ledger), and GL rows are the only rows that mark a reversal ("On
 #: cancellation of"), so each reversal counts from the moment it was booked, whatever
 #: cancelled it: the document, or the unlinking of one allocation of an advance. The settled
-#: document comes from the GL row; ERPNext blanks ``against_voucher`` of GL rows when a
-#: reference is removed (an invoice cancelled, an allocation unlinked) but leaves the
-#: delinked ledger rows alone, so the twin supplies it then: the latest ledger row of the
-#: same account, party, amount and line (``voucher_detail_no``: the reference row of a
-#: payment's advance allocation, the account row of a journal entry; blank for the party
-#: rows of a classic payment) written before the GL row. Rows of one cancellation that
-#: agree in all of these settle the same document, so the choice among them is immaterial.
+#: document comes from the GL row, or from its ledger twins where ERPNext blanked it
+#: (:func:`_twins`); where the twins name several documents the reversal is listed under
+#: the voucher itself with :data:`UNRESOLVED_SUFFIX` and ``unresolved = 1``, which the
+#: export reports as a warning.
 _UNDONE_REVERSALS = f"""
 		SELECT
-			gle.party, gle.account, gle.posting_date,
-			-(CASE WHEN acc.account_type = 'Receivable'
-				THEN gle.debit - gle.credit ELSE gle.credit - gle.debit END) AS amount,
-			gle.voucher_type, gle.voucher_no,
-			COALESCE(NULLIF(gle.against_voucher_type, ''), twin.against_voucher_type, gle.voucher_type),
-			COALESCE(NULLIF(gle.against_voucher, ''), twin.against_voucher_no, gle.voucher_no),
-			gle.company
-		FROM `tabGL Entry` gle
-		JOIN `tabAccount` acc ON acc.name = gle.account
-		LEFT JOIN `tabPayment Ledger Entry` twin ON twin.name = (
-			SELECT candidate.name FROM `tabPayment Ledger Entry` candidate
-			WHERE candidate.voucher_type = gle.voucher_type AND candidate.voucher_no = gle.voucher_no
-				AND candidate.account = gle.account AND candidate.party = gle.party
-				AND IFNULL(candidate.voucher_detail_no, '') = IFNULL(gle.voucher_detail_no, '')
-				AND ROUND(candidate.amount, 2) = ROUND(CASE WHEN acc.account_type = 'Receivable'
-					THEN gle.debit - gle.credit ELSE gle.credit - gle.debit END, 2)
-				AND candidate.creation <= gle.creation
-			ORDER BY candidate.creation DESC LIMIT 1
-		)
-		WHERE gle.company = %(company)s
-			AND gle.is_cancelled = 1
-			AND gle.remarks LIKE '{REVERSAL_REMARK}'
-			AND DATE(gle.creation) > %(to_date)s
-			AND gle.posting_date <= %(to_date)s
-			AND IFNULL(gle.finance_book, '') IN ('', %(finance_book)s)
-			AND gle.party_type = %(party_type)s
-			AND IFNULL(gle.party, '') != ''
-			AND acc.account_type = %(account_type)s
+			rev.party, rev.account, rev.posting_date, rev.amount, rev.voucher_type, rev.voucher_no,
+			CASE WHEN rev.targets > 1 THEN rev.voucher_type
+				ELSE COALESCE(rev.against_voucher_type, rev.twin_type, rev.voucher_type) END
+				AS against_voucher_type,
+			CASE WHEN rev.targets > 1 THEN CONCAT(rev.voucher_no, '{UNRESOLVED_SUFFIX}')
+				ELSE COALESCE(rev.against_voucher_no, rev.twin_no, rev.voucher_no) END
+				AS against_voucher_no,
+			rev.company,
+			CASE WHEN rev.targets > 1 THEN 1 ELSE 0 END AS unresolved
+		FROM (
+			SELECT
+				gle.party, gle.account, gle.posting_date, -{_GL_LEDGER_AMOUNT} AS amount,
+				gle.voucher_type, gle.voucher_no, gle.company,
+				NULLIF(gle.against_voucher_type, '') AS against_voucher_type,
+				NULLIF(gle.against_voucher, '') AS against_voucher_no,
+				CASE WHEN IFNULL(gle.against_voucher, '') = ''
+					THEN {_twins("COUNT(DISTINCT ledger.against_voucher_type, ledger.against_voucher_no)")}
+					ELSE 1 END AS targets,
+				CASE WHEN IFNULL(gle.against_voucher, '') = ''
+					THEN {_twins("MAX(ledger.against_voucher_type)")} END AS twin_type,
+				CASE WHEN IFNULL(gle.against_voucher, '') = ''
+					THEN {_twins("MAX(ledger.against_voucher_no)")} END AS twin_no
+			FROM `tabGL Entry` gle
+			JOIN `tabAccount` acc ON acc.name = gle.account
+			WHERE gle.company = %(company)s
+				AND gle.is_cancelled = 1
+				AND gle.remarks LIKE '{REVERSAL_REMARK}'
+				AND DATE(gle.creation) > %(to_date)s
+				AND gle.posting_date <= %(to_date)s
+				AND IFNULL(gle.finance_book, '') IN ('', %(finance_book)s)
+				AND gle.party_type = %(party_type)s
+				AND IFNULL(gle.party, '') != ''
+				AND acc.account_type = %(account_type)s
+		) rev
 """
 
 #: The settled document is part of the stock at the key date: its own ledger row (a
@@ -126,13 +176,16 @@ _OPEN_ITEMS = f"""
 		MIN(row.open_voucher_type) AS open_voucher_type,
 		row.account AS account,
 		MIN(row.posting_date) AS posting_date,
-		SUM(row.amount) AS open_amount
+		SUM(row.amount) AS open_amount,
+		MAX(row.unresolved) AS unresolved
 	FROM (
 		SELECT
-			row.party, row.account, row.posting_date, row.amount,
-			CASE WHEN row.voucher_no = row.against_voucher_no OR {_TARGET_IN_STOCK}
+			row.party, row.account, row.posting_date, row.amount, row.unresolved,
+			CASE WHEN row.unresolved = 1 OR row.voucher_no = row.against_voucher_no
+					OR {_TARGET_IN_STOCK}
 				THEN row.against_voucher_no ELSE row.voucher_no END AS open_voucher,
-			CASE WHEN row.voucher_no = row.against_voucher_no OR {_TARGET_IN_STOCK}
+			CASE WHEN row.unresolved = 1 OR row.voucher_no = row.against_voucher_no
+					OR {_TARGET_IN_STOCK}
 				THEN row.against_voucher_type ELSE row.voucher_type END AS open_voucher_type
 		FROM (
 			{_LEDGER_ROWS}
@@ -179,6 +232,22 @@ def iter_suppliers(ctx: ExtractionContext) -> Iterator[dict]:
 
 def _iter_rows(ctx: ExtractionContext, party_type: str) -> Iterator[dict]:
 	for row in get_open_items(ctx, party_type):
+		if row.unresolved:
+			ctx.protocol.add_warning(
+				code="unresolved_allocation",
+				message=(
+					"Mindestens eine nach dem Stichtag stornierte Zahlungszuordnung lässt sich "
+					"keiner Rechnung mehr eindeutig zuordnen."
+				),
+				hint=(
+					"ERPNext hat die Rechnungsreferenz der Stornozeile beim Storno der Rechnung "
+					"geleert, und mehrere gleich hohe Zuordnungen kommen in Frage. Der Betrag "
+					f"steht unter dem Zahlungsbeleg mit dem Zusatz „{UNRESOLVED_SUFFIX.strip()}“; "
+					"der Saldo der Partei ist vollständig, die betroffenen Rechnungen erscheinen "
+					"einzeln als offen. Klären Sie die Zuordnung anhand der Zahlungsbelege."
+				),
+				sample=row.open_voucher,
+			)
 		yield {
 			"Partei": row.party,
 			"Beleg": row.open_voucher,

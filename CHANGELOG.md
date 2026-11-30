@@ -41,6 +41,21 @@
   Zuordnung zählt zum Buchungsdatum der Zahlung (wie die ERPNext-Berichte Accounts
   Receivable/Payable zum Stichtag); Stornos nach dem Stichtag folgen derselben Regel wie im
   Journal. Beschreibung in SPEC.md, Stufe 2.
+- Fünfte Nachprüfung zu den offenen Posten: (1) Journal und offene Posten widersprachen
+  sich zwischen dem Lösen einer Anzahlungszuordnung und dem Storno der Zahlung, weil der
+  Stichtagsfilter des Journals belegweise auf den späteren Vollstorno sah. Der Filter gilt
+  jetzt je Buchungszeile: Die früheste Gegenbuchung desselben Belegs mit derselben
+  Zeilenkennung (`voucher_detail_no`) datiert den Storno der Zeile, ersatzweise der Storno
+  des Belegs. Der Anzahlungstest gleicht an drei Stichtagen den Journalsaldo der
+  Personenkonten mit der Summe der offenen Posten ab. (2) Gleich hohe Zuordnungen einer
+  stornierten Zahlung konnten nach dem Storno einer Rechnung (ERPNext leert dann die
+  Referenz der Stornozeilen) derselben Rechnung zugerechnet werden. Zielbelege, die eine
+  andere Stornozeile noch nennt, sind vergeben; bleibt genau einer, ist er es. Bleiben
+  mehrere, steht der Betrag unter der Zahlung mit dem Zusatz „(Zuordnung ungeklärt)“ und
+  das Protokoll warnt (`unresolved_allocation`). Regression: zwei gleich hohe Zuordnungen,
+  Zahlungsstorno, Storno einer und dann beider Rechnungen. Jans Entscheidung zur
+  Stichtagsregel (Option A, Buchungs- und Wirksamkeitsdaten statt Kenntnisstand) in
+  SPEC.md, Stufe 2.
 - Vierte Nachprüfung zu den offenen Posten: Die Hälftenregel setzte gleich viele
   Originale wie Gegenbuchungen voraus; beim Buchen zusammengeführte Zeilen (40/79 → eine
   Zeile −119) werden beim Journalstorno aber einzeln gespiegelt, und bei Anzahlungen auf

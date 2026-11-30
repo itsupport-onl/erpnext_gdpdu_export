@@ -48,17 +48,47 @@ def cancelled_after_key_date(voucher_type: str, voucher_no: str) -> str:
 		) > %(to_date)s"""
 
 
+def reversed_after_key_date(alias: str) -> str:
+	"""SQL predicate: the flagged GL row ``alias`` was reversed after ``to_date``.
+
+	Per row, not per voucher: a payment booked on a separate advance account is reversed
+	in parts, the rows of one allocation when it is unlinked (ERPNext's partial
+	cancellation reverses the rows of one ``voucher_detail_no``, the payment's reference
+	row), the rest when the document is cancelled. Each mirrored row carries the line of
+	the row it reverses, so the earliest mirrored row of the same voucher and line dates
+	the reversal of that row; a merged row keeps the line of its first part and is
+	reversed when that part is. A row whose line has no mirrored row of its own falls
+	back to the voucher's cancellation (its last mirrored row). The query's params must
+	carry ``to_date``.
+	"""
+	return f"""COALESCE(
+			(
+				SELECT DATE(MIN(rev.creation)) FROM `tabGL Entry` rev
+				WHERE rev.voucher_type = {alias}.voucher_type AND rev.voucher_no = {alias}.voucher_no
+					AND rev.remarks LIKE '{REVERSAL_REMARK}'
+					AND IFNULL(rev.voucher_detail_no, '') = IFNULL({alias}.voucher_detail_no, '')
+			),
+			(
+				SELECT DATE(MAX(rev.creation)) FROM `tabGL Entry` rev
+				WHERE rev.voucher_type = {alias}.voucher_type AND rev.voucher_no = {alias}.voucher_no
+					AND rev.remarks LIKE '{REVERSAL_REMARK}'
+			)
+		) > %(to_date)s"""
+
+
 #: SQL fragment for GL queries: rows that were booked at the key date. Live rows always,
-#: rows of a cancelled voucher only if the cancellation came after ``to_date``, and then
-#: only the original rows, never the mirrored ones. A voucher cancelled on or before the
-#: key date disappears entirely, as in ERPNext's own ledger reports. The immutable ledger
-#: of ERPNext v16 posts mirrored rows as live entries on the cancellation date instead;
-#: they pass the first branch like any other live row.
+#: flagged rows only if their reversal came after ``to_date`` (see
+#: :func:`reversed_after_key_date`), and never the mirrored rows themselves. A voucher
+#: cancelled on or before the key date disappears entirely, as in ERPNext's own ledger
+#: reports; an allocation unlinked on or before the key date disappears while the rest
+#: of its payment stays, so the journal agrees with the open items at every key date.
+#: The immutable ledger of ERPNext v16 posts mirrored rows as live entries on the
+#: cancellation date instead; they pass the first branch like any other live row.
 GL_ENTRY_BOOKED_CONDITION = f"""AND (
 			IFNULL(gle.is_cancelled, 0) = 0
 			OR (
 				IFNULL(gle.remarks, '') NOT LIKE '{REVERSAL_REMARK}'
-				AND {cancelled_after_key_date('gle.voucher_type', 'gle.voucher_no')}
+				AND {reversed_after_key_date("gle")}
 			)
 		)"""
 

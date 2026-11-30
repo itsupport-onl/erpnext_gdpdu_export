@@ -22,6 +22,7 @@ from frappe.utils import now_datetime, nowdate
 from erpnext_gdpdu_export.gdpdu.dtd import get_dtd, validate_index_xml
 from erpnext_gdpdu_export.gdpdu.extractors import ExtractionContext, journal, taxes
 from erpnext_gdpdu_export.gdpdu.extractors import assets as asset_extractor
+from erpnext_gdpdu_export.gdpdu.extractors.open_items import UNRESOLVED_SUFFIX
 from erpnext_gdpdu_export.gdpdu.index_xml import INDEX_FILE_NAME
 from erpnext_gdpdu_export.gdpdu.package import PROTOCOL_FILE_NAME, README_FILE_NAME, build_package
 from erpnext_gdpdu_export.gdpdu.protocol import Protocol
@@ -740,24 +741,31 @@ class TestGDPdUExport(AppTestCase):
 			# Key date before both reversals: both allocations count at the payment's posting
 			# date (SPEC, option A), so both invoices are settled and the advance account
 			# carries the second allocation as a receivable of the payment.
-			rows = self.open_items(self.build())
+			result = self.build()
+			rows = self.open_items(result)
 			self.assertNotIn(first, rows)
 			self.assertNotIn(second, rows)
 			self.assertEqual(rows[payment]["OffenerBetrag"], "119,00")
 			self.assertEqual(rows[payment]["Konto"], "1495")
+			self._assert_journal_matches_open_items(result, "1400", "1495")
 
 			# Key date between the unlinking and the cancellation: the first allocation is
-			# reversed, the second settles its invoice, the advance is used up.
-			rows = self.open_items(build_package(COMPANY, self.from_date, f"{self.year + 1}-01-31"))
+			# reversed, the second settles its invoice, the advance is used up. The journal
+			# hides the rows of the unlinked allocation while the rest of the payment stays.
+			result = build_package(COMPANY, self.from_date, f"{self.year + 1}-01-31")
+			rows = self.open_items(result)
 			self.assertEqual(rows[first]["OffenerBetrag"], "119,00")
 			self.assertNotIn(second, rows)
 			self.assertNotIn(payment, rows)
+			self._assert_journal_matches_open_items(result, "1400", "1495")
 
 			# Key date after the cancellation: nothing of the payment is left.
-			rows = self.open_items(build_package(COMPANY, self.from_date, f"{self.year + 1}-03-31"))
+			result = build_package(COMPANY, self.from_date, f"{self.year + 1}-03-31")
+			rows = self.open_items(result)
 			self.assertEqual(rows[first]["OffenerBetrag"], "119,00")
 			self.assertEqual(rows[second]["OffenerBetrag"], "119,00")
 			self.assertNotIn(payment, rows)
+			self._assert_journal_matches_open_items(result, "1400", "1495")
 		finally:
 			if payment:
 				date_reversal_rows(
@@ -768,10 +776,93 @@ class TestGDPdUExport(AppTestCase):
 			remove_voucher("Sales Invoice", second)
 			frappe.db.commit()
 
+	def test_equal_allocations_of_a_cancelled_payment_after_an_invoice_cancellation(self):
+		"""Follow-up: the settled document of a mirrored GL row, blanked by ERPNext.
+
+		A payment settling two invoices with equal amounts is cancelled after the key date,
+		then one invoice is cancelled too: ERPNext blanks the invoice on the payment's GL
+		rows, the mirrored ones included. The row still naming the other invoice takes that
+		invoice, so the blanked row belongs to the cancelled one. Once both invoices are
+		cancelled nothing tells the two blanked rows apart: their reversals are listed under
+		the payment with a marker, the invoices stay open each, and the export warns.
+		"""
+		next_year = self.year + 1
+		first = second = payment = None
+		try:
+			with accounts_setting("unlink_payment_on_cancellation_of_invoice", 1):
+				first = create_unpaid_invoice(self.accounts, "Gleich hohe Zuordnung GDPdU 1")
+				second = create_unpaid_invoice(self.accounts, "Gleich hohe Zuordnung GDPdU 2")
+				payment = _create_payment(
+					self.accounts, 238, "BANK-4715-DOPPELT", None, {first: 119, second: 119}
+				)
+				frappe.get_doc("Payment Entry", payment).cancel()
+				set_cancellation_time(payment, f"{next_year}-01-10 09:00:00", ledger_rows=False)
+				frappe.get_doc("Sales Invoice", first).cancel()
+				set_cancellation_time(first, f"{next_year}-01-20 09:00:00", ledger_rows=False)
+
+				result = self.build()
+				rows = self.open_items(result)
+				for voucher in (first, second, payment):
+					self.assertNotIn(voucher, rows)
+				self.assertNotIn(f"{payment}{UNRESOLVED_SUFFIX}", rows)
+				self.assertNotIn(
+					"unresolved_allocation", [warning.code for warning in result.protocol.warnings]
+				)
+				self._assert_journal_matches_open_items(result, "1400")
+
+				frappe.get_doc("Sales Invoice", second).cancel()
+				set_cancellation_time(second, f"{next_year}-01-20 10:00:00", ledger_rows=False)
+
+				result = self.build()
+				rows = self.open_items(result)
+				self.assertEqual(rows[first]["OffenerBetrag"], "119,00")
+				self.assertEqual(rows[second]["OffenerBetrag"], "119,00")
+				marked = rows[f"{payment}{UNRESOLVED_SUFFIX}"]
+				self.assertEqual(marked["OffenerBetrag"], "-238,00")
+				self.assertEqual(marked["Belegart"], "Payment Entry")
+				self.assertNotIn(payment, rows)
+				warnings = {warning.code: warning for warning in result.protocol.warnings}
+				self.assertIn("unresolved_allocation", warnings)
+				self.assertIn(f"{payment}{UNRESOLVED_SUFFIX}", warnings["unresolved_allocation"].samples)
+				self._assert_journal_matches_open_items(result, "1400")
+		finally:
+			for voucher in (payment, first, second):
+				if voucher:
+					set_cancellation_time(voucher, str(now_datetime()), ledger_rows=False)
+			remove_voucher("Payment Entry", payment)
+			remove_voucher("Sales Invoice", first)
+			remove_voucher("Sales Invoice", second)
+			frappe.db.commit()
+
 	def open_items(self, result) -> dict[str, dict]:
 		"""The customer open items of a package, by document number."""
 		files = self.read_package(result)
 		return {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
+
+	def _assert_journal_matches_open_items(self, result, *account_keys: str) -> None:
+		"""The journal balance of a receivable account equals the sum of its open items.
+
+		Holds as long as the period starts with the first booking of the account (the
+		fixtures book nothing before the test year), since the journal covers the period
+		and the open items everything up to the key date.
+		"""
+		from decimal import Decimal
+
+		def amount(text: str) -> Decimal:
+			return Decimal(text.replace(",", "."))
+
+		files = self.read_package(result)
+		journal = self.read_csv(files, "journal.csv")
+		open_items = self.read_csv(files, "opos_debitoren.csv")
+		for key in account_keys:
+			booked = sum(
+				(amount(row["Soll"]) - amount(row["Haben"]) for row in journal if row["Konto"] == key),
+				Decimal(0),
+			)
+			open_amount = sum(
+				(amount(row["OffenerBetrag"]) for row in open_items if row["Konto"] == key), Decimal(0)
+			)
+			self.assertEqual(booked, open_amount, key)
 
 	def _open_amount(self, files: dict[str, bytes], voucher: str) -> str | None:
 		rows = {row["Beleg"]: row for row in self.read_csv(files, "opos_debitoren.csv")}
