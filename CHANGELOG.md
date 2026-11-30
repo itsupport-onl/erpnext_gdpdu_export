@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Geändert
 - **Maßgebliches Finanzbuch.** Journal, Geschäftspartner mit Bewegung und offene Posten
   exportieren aus `GL Entry` nur noch die Buchungen des Standard-Finanzbuchs des Unternehmens

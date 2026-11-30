@@ -15,7 +15,7 @@ ERPNext-, Netzwerk- und IT-Security-Spezialisten aus Berlin. Dauerhaft kostenlos
 [kommerziellen Support](#kommerzieller-support) gibt es, wenn jemand anderes das
 übernehmen soll.
 
-> **Status: Vorabversion (0.3.1), noch nicht mit IDEA verprobt.** Die Validierung der
+> **Status: Vorabversion (0.4.0), noch nicht mit IDEA verprobt.** Die Validierung der
 > `index.xml` gegen die Original-DTD des Beschreibungsstandards (`gdpdu-01-08-2002.dtd`)
 > steht aus und erfolgt, sobald die DTD hinterlegt ist; bis dahin ist die Konformität
 > zum Standard nicht belegt. 138 Tests laufen auf ERPNext v15 und v16. Außerdem steht
